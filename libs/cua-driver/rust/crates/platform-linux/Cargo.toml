@@ -44,8 +44,9 @@ atspi = { version = "0.30", default-features = false, features = ["proxies", "wr
 # per application on the shared connection; 64 queued name changes stall the
 # socket reader and the connection never reads another event (#4894).
 # LibreOffice also advertises a private socket its VCL main loop never
-# services. The session a11y bus is what gdbus/pyatspi use and is the only
-# route this crate takes; the CI feature-graph guard keeps `p2p` out.
+# services. The session a11y bus is what gdbus/pyatspi use and is the route
+# this crate reads over (a menu command alone may use a one-shot peer
+# connection, see the zbus entry); the CI feature-graph guard keeps `p2p` out.
 atspi-connection = { version = "0.14", default-features = false, features = ["wrappers"] }
 evdev = "0.12"
 # Math-expression evaluator for parallel_mouse_drag `fn` paths (y = f(x)).
@@ -82,7 +83,10 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "s
 # zbus is pulled transitively via ashpd + atspi but declared directly so
 # the portal-probe path in wayland::portal_screenshot can talk to the
 # session bus without going through ashpd's higher-level builders.
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+# `p2p` here is zbus's client/server peer support (Builder::p2p), used for
+# one-shot connections to an app's private AT-SPI socket (atspi::native::
+# menu_peer); it is not atspi-connection's `p2p`, which stays off (above).
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
 # Parse `file://` URIs returned by org.freedesktop.portal.Screenshot.
 # ashpd re-exports `url` transitively; declared explicitly so ashpd
 # version bumps cannot silently break the resolver.

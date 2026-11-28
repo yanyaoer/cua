@@ -2983,6 +2983,30 @@ impl BrowserEngine {
             }
             None => None,
         };
+        self.fresh_semantic_snapshot(
+            session,
+            target_id,
+            tab_id,
+            semantic_scope,
+            query,
+            DEFAULT_SEMANTIC_NODE_BUDGET,
+        )
+        .await
+    }
+
+    /// Collect a fresh semantic document for one tab, page it with `budget`
+    /// and make it the tab's only live snapshot. `get_browser_state` pages
+    /// with the display budget; `browser_find` asks for exactly the matches
+    /// it returns.
+    pub(crate) async fn fresh_semantic_snapshot(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+        semantic_scope: Option<SemanticScope>,
+        query: Option<&str>,
+        budget: usize,
+    ) -> Result<SemanticSnapshotOutcome, BrowserRefusal> {
         let record = self.store.get_target(session, target_id)?;
         let tab = record.tabs.get(tab_id).cloned().ok_or_else(|| {
             refuse(
@@ -3112,15 +3136,10 @@ impl BrowserEngine {
             semantic.complete = false;
         }
 
-        let page = semantic.page(
-            0,
-            DEFAULT_SEMANTIC_NODE_BUDGET,
-            query,
-            semantic_scope.as_ref(),
-        );
+        let page = semantic.page(0, budget, query, semantic_scope.as_ref());
         let next_offset = page.next_offset;
         let snapshot_id = self.store.mint_snapshot_id();
-        let scope = if scope_ref.is_some() {
+        let scope = if semantic_scope.is_some() {
             "subtree"
         } else if query.is_some() {
             "query"

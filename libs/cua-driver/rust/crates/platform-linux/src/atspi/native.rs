@@ -29,6 +29,7 @@ use super::{AtspiIdentity, AtspiNode};
 
 pub mod hit;
 pub(crate) mod hit_test;
+mod menu_peer;
 
 /// Per-call D-Bus timeout: a single unresponsive accessible (common in large,
 /// lazily-built trees like Chromium's) must not stall the whole walk.
@@ -4111,7 +4112,7 @@ pub fn invoke_menu_path_in(
                     // sent and unanswered, it ends the call; an error reply is
                     // InputMayHaveLanded. Only a decline may open the menus.
                     let (action, chosen) = menu_node_action(target, last).await?;
-                    match do_action(&action, chosen).await? {
+                    match menu_peer::do_menu_action(&action, chosen).await? {
                         Some(true) => return Ok(true),
                         None => return Ok(false),
                         Some(false) => {}
@@ -4167,15 +4168,17 @@ pub fn invoke_menu_path_in(
 
 /// Fire the menu item at the end of the path, the one that runs the command.
 /// `Ok(true)` when the toolkit accepted it, `Ok(false)` when it did not answer
-/// in time: an item whose command opens a dialog answers only once the dialog
-/// closes, so the command was sent and must not be refused (and invoked
-/// again). An error reply is [`InputMayHaveLanded`].
+/// in time: an item whose command opens a dialog may answer only once the
+/// dialog closes, so the command was sent and must not be refused (and
+/// invoked again). An error reply is [`InputMayHaveLanded`]. The command goes
+/// over a one-shot peer connection when the app offers one, so a modal dialog
+/// it opens does not stall the app's bus connection ([`menu_peer`]).
 async fn run_menu_command(
     action: &atspi::proxy::action::ActionProxy<'_>,
     index: i32,
     depth: usize,
 ) -> Result<bool> {
-    match do_action(action, index).await? {
+    match menu_peer::do_menu_action(action, index).await? {
         Some(true) => Ok(true),
         Some(false) => Err(anyhow!(
             "menu path segment {depth} rejected its native action"
