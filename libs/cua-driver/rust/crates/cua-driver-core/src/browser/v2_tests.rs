@@ -22,6 +22,7 @@ use crate::protocol::{Content, ToolResult};
 use crate::tool::Tool;
 
 use super::engine::BrowserEngine;
+use super::find::BrowserFindTool;
 use super::mock_cdp::{MockCdpServer, MockEvent, MockHandler, MockReply};
 use super::platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserForegroundWatch, BrowserPlatform,
@@ -95,6 +96,22 @@ pub(super) struct FixtureState {
     /// contenteditable) instead of being a single-line input.
     multiline_field: bool,
     semantic_large_page: bool,
+    /// Extra offscreen "Ledger row <n>" buttons on the large page.
+    semantic_extra_rows: usize,
+    /// The large page grows a "Quarterly report" button once browser_find
+    /// has scrolled this many times (a lazily loaded list).
+    find_reveal_after_scrolls: Option<u32>,
+    /// browser_find scroll steps the page accepted so far.
+    find_scrolls: u32,
+    /// browser_find scroll steps the page accepts before its end.
+    find_scroll_limit: u32,
+    /// The page's current find scroll offset, in CSS px.
+    find_offset: f64,
+    /// A trusted mouseWheel scrolls the page (instead of only the DOM write).
+    find_wheel_scrolls: bool,
+    /// Role the page reports for the find scroll container (a hostile or
+    /// verbose page can make this arbitrarily long).
+    find_container_role: String,
     semantic_html_style: String,
     semantic_full_dom_fails: bool,
     semantic_full_dom_times_out: bool,
@@ -202,6 +219,13 @@ impl Default for FixtureState {
             page_sessions: Vec::new(),
             multiline_field: false,
             semantic_large_page: false,
+            semantic_extra_rows: 0,
+            find_reveal_after_scrolls: None,
+            find_scrolls: 0,
+            find_scroll_limit: 10,
+            find_offset: 0.0,
+            find_wheel_scrolls: false,
+            find_container_role: "feed".into(),
             semantic_html_style: String::new(),
             semantic_full_dom_fails: false,
             semantic_full_dom_times_out: false,
@@ -245,7 +269,7 @@ fn screenshot_png_base64(width: u32, height: u32) -> String {
     BASE64.encode(encoded.into_inner())
 }
 
-type SharedState = Arc<StdMutex<FixtureState>>;
+pub(super) type SharedState = Arc<StdMutex<FixtureState>>;
 
 /// Main-frame document: a plain button, an open shadow root with an
 /// input, a user-agent shadow root (must be skipped), a same-process
@@ -532,6 +556,60 @@ fn semantic_layout_snapshot(backends: &[i64], bounds: &[[f64; 4]]) -> Value {
     })
 }
 
+/// Large-page nodes that browser_find tests add: (backend id, name, y).
+fn find_fixture_rows(st: &FixtureState) -> Vec<(i64, String, f64)> {
+    let mut rows = (0..st.semantic_extra_rows)
+        .map(|id| {
+            (
+                20_000 + id as i64,
+                format!("Ledger row {id}"),
+                3_000.0 + id as f64 * 40.0,
+            )
+        })
+        .collect::<Vec<_>>();
+    if st
+        .find_reveal_after_scrolls
+        .is_some_and(|after| st.find_scrolls >= after)
+    {
+        rows.push((9_000, "Quarterly report".to_owned(), 2_400.0));
+    }
+    rows
+}
+
+fn extend_large_document(document: &mut Value, rows: &[(i64, String, f64)]) {
+    let children = document["root"]["children"][0]["children"]
+        .as_array_mut()
+        .expect("large document children");
+    for (backend, name, _) in rows {
+        children.push(json!({
+            "nodeType": 1,
+            "nodeName": "BUTTON",
+            "backendNodeId": backend,
+            "attributes": ["aria-label", name],
+        }));
+    }
+}
+
+fn extend_large_ax_tree(tree: &mut Value, rows: &[(i64, String, f64)]) {
+    let nodes = tree["nodes"].as_array_mut().expect("ax nodes");
+    for (backend, name, _) in rows {
+        let node_id = format!("find-{backend}");
+        nodes[0]["childIds"]
+            .as_array_mut()
+            .expect("root child ids")
+            .push(json!(node_id));
+        nodes.push(json!({
+            "nodeId": node_id,
+            "parentId": "root-main",
+            "ignored": false,
+            "backendDOMNodeId": backend,
+            "role": {"value": "button"},
+            "name": {"value": name},
+            "childIds": []
+        }));
+    }
+}
+
 fn oopif_document() -> Value {
     json!({
         "root": {
@@ -554,7 +632,7 @@ fn oopif_document() -> Value {
     })
 }
 
-fn fixture_handler(state: SharedState) -> MockHandler {
+pub(super) fn fixture_handler(state: SharedState) -> MockHandler {
     Arc::new(move |call| {
         let mut st = state.lock().unwrap();
         st.calls.push((
@@ -698,7 +776,9 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::ok(truncated_semantic_document())
                 } else {
                     MockReply::ok(if st.semantic_large_page {
-                        large_semantic_document(&st.semantic_html_style)
+                        let mut document = large_semantic_document(&st.semantic_html_style);
+                        extend_large_document(&mut document, &find_fixture_rows(&st));
+                        document
                     } else {
                         main_document()
                     })
@@ -713,7 +793,11 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             "Accessibility.getFullAXTree" if is_tab => {
                 let frame_id = call.params["frameId"].as_str().unwrap_or("F_MAIN");
                 if st.semantic_large_page {
-                    MockReply::ok(large_semantic_ax_tree(frame_id))
+                    let mut tree = large_semantic_ax_tree(frame_id);
+                    if frame_id == "F_MAIN" {
+                        extend_large_ax_tree(&mut tree, &find_fixture_rows(&st));
+                    }
+                    MockReply::ok(tree)
                 } else {
                     MockReply::ok(json!({"nodes": []}))
                 }
@@ -740,6 +824,10 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     for id in 0..305_i64 {
                         backends.push(3_000 + id);
                         bounds.push([20.0, 2_000.0 + id as f64 * 40.0, 160.0, 30.0]);
+                    }
+                    for (backend, _, y) in find_fixture_rows(&st) {
+                        backends.push(backend);
+                        bounds.push([20.0, y, 160.0, 30.0]);
                     }
                     MockReply::ok(semantic_layout_snapshot(&backends, &bounds))
                 } else {
@@ -794,6 +882,80 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     (None, Some(backend)) => MockReply::ok(json!({ "backendNodeId": backend })),
                     (None, None) => MockReply::err(-32000, "No node found at given location"),
                 }
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains(super::find::SCROLL_PLAN_MARKER)
+                    }) =>
+            {
+                MockReply::ok(json!({
+                    "result": {
+                        "type": "object",
+                        "value": {
+                            "found": true,
+                            "page": false,
+                            "tag": "div",
+                            "role": st.find_container_role.clone(),
+                            "x": 0.0, "y": 100.0, "width": 800.0, "height": 500.0,
+                            "before": st.find_offset,
+                            "step": 400.0
+                        }
+                    }
+                }))
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains(super::find::SCROLL_APPLY_MARKER)
+                    }) =>
+            {
+                if st.find_scrolls < st.find_scroll_limit {
+                    st.find_scrolls += 1;
+                    st.find_offset += 400.0;
+                }
+                MockReply::ok(json!({ "result": { "type": "object", "value": { "found": true } } }))
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains(super::find::SCROLL_PROBE_MARKER)
+                    }) =>
+            {
+                MockReply::ok(json!({
+                    "result": {
+                        "type": "object",
+                        "value": {
+                            "found": true,
+                            "offset": st.find_offset,
+                            "at_end": st.find_scrolls >= st.find_scroll_limit
+                        }
+                    }
+                }))
+            }
+            "Input.dispatchMouseEvent"
+                if call.params["type"] == "mouseWheel" && st.find_wheel_scrolls =>
+            {
+                if st.find_scrolls < st.find_scroll_limit {
+                    st.find_scrolls += 1;
+                    st.find_offset += 400.0;
+                }
+                MockReply::ok(json!({}))
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expression| expression.contains(super::find::SETTLE_MARKER)) =>
+            {
+                MockReply::ok(json!({
+                    "result": {
+                        "type": "string",
+                        "value": format!("complete|{}", st.find_scrolls)
+                    }
+                }))
             }
             "Runtime.evaluate"
                 if call.params["expression"] == "document.visibilityState === 'visible'" =>
@@ -6527,4 +6689,364 @@ async fn a_failed_single_line_probe_refuses_before_typing() {
     );
     assert!(recorded_calls(&f, "Input.insertText").is_empty());
     assert!(recorded_calls(&f, "Input.dispatchKeyEvent").is_empty());
+}
+
+// ── browser_find ─────────────────────────────────────────────────────────────
+
+async fn find(f: &Fixture, target_id: &str, tab_id: &str, extra: Value) -> Value {
+    let mut args = json!({ "target_id": target_id, "tab_id": tab_id, "session": SESSION });
+    args.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    structured(&BrowserFindTool::new(f.engine.clone()).invoke(args).await).clone()
+}
+
+fn find_scroll_calls(f: &Fixture) -> usize {
+    recorded_calls(f, "Runtime.evaluate")
+        .iter()
+        .filter(|(_, params)| {
+            params["expression"]
+                .as_str()
+                .is_some_and(|expression| expression.contains(super::find::SCROLL_APPLY_MARKER))
+        })
+        .count()
+}
+
+fn find_wheel_calls(f: &Fixture) -> Vec<Value> {
+    recorded_calls(f, "Input.dispatchMouseEvent")
+        .into_iter()
+        .filter(|(_, params)| params["type"] == "mouseWheel")
+        .map(|(_, params)| params)
+        .collect()
+}
+
+#[tokio::test]
+async fn browser_find_first_screen_hit_needs_no_scroll_and_its_ref_resolves() {
+    let f = fixture_with(|st| st.semantic_large_page = true).await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "reply" })).await;
+
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["mode"], "find", "{found}");
+    assert_eq!(found["match"], "exact", "{found}");
+    assert_eq!(found["scroll"]["performed"], false, "{found}");
+    assert_eq!(find_scroll_calls(&f), 0);
+    let matches = found["matches"].as_array().expect("matches");
+    let reply = matches
+        .iter()
+        .find(|entry| entry["name"] == "Reply")
+        .unwrap_or_else(|| panic!("Reply button missing: {found}"));
+    assert_eq!(reply["role"], "button");
+    assert_eq!(reply["visibility"], "in_viewport");
+    let external = reply["ref"].as_str().unwrap();
+    let entry = f
+        .engine
+        .store
+        .resolve_ref(SESSION, &target, &tab, external)
+        .expect("a find ref resolves like a snapshot ref");
+    assert_eq!(entry.backend_node_id, 2011);
+}
+
+#[tokio::test]
+async fn browser_find_scrolls_until_a_lazily_loaded_match_appears() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_reveal_after_scrolls = Some(2);
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Quarterly report" })).await;
+
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "exact", "{found}");
+    assert_eq!(found["scroll"]["performed"], true, "{found}");
+    assert_eq!(found["scroll"]["steps"], 2, "{found}");
+    assert_eq!(found["scroll"]["exhausted"], false, "{found}");
+    assert_eq!(found["scroll"]["container"]["role"], "feed", "{found}");
+    assert_eq!(find_scroll_calls(&f), 2);
+    // The fixture's wheel moves nothing, so the trusted attempt is followed by
+    // the DOM write; neither route activates the tab.
+    assert!(find_wheel_calls(&f)
+        .iter()
+        .all(|params| params["type"] == "mouseWheel" && params["deltaY"].as_f64().unwrap() > 0.0));
+    assert!(!find_wheel_calls(&f).is_empty());
+    assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
+    assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+    let matches = found["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 1, "{found}");
+    assert_eq!(matches[0]["name"], "Quarterly report");
+    let entry = f
+        .engine
+        .store
+        .resolve_ref(SESSION, &target, &tab, matches[0]["ref"].as_str().unwrap())
+        .expect("the match after scrolling resolves");
+    assert_eq!(entry.backend_node_id, 9_000);
+}
+
+#[tokio::test]
+async fn browser_find_prefers_a_trusted_wheel_at_the_container_centre() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_reveal_after_scrolls = Some(1);
+        st.find_wheel_scrolls = true;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Quarterly report" })).await;
+
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "exact", "{found}");
+    assert_eq!(found["scroll"]["steps"], 1, "{found}");
+    let wheels = find_wheel_calls(&f);
+    assert_eq!(wheels.len(), 1, "{found}");
+    assert_eq!(
+        wheels[0]["x"].as_f64().unwrap(),
+        400.0,
+        "container centre x"
+    );
+    assert_eq!(
+        wheels[0]["y"].as_f64().unwrap(),
+        350.0,
+        "container centre y"
+    );
+    assert_eq!(wheels[0]["deltaY"].as_f64().unwrap(), 400.0);
+    // The wheel moved the page, so no DOM write was needed.
+    assert_eq!(find_scroll_calls(&f), 0);
+}
+
+#[tokio::test]
+async fn browser_find_stops_at_the_end_of_the_container_and_after_four_steps() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_scroll_limit = 1;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Nonexistent widget" })).await;
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "none", "{found}");
+    assert_eq!(found["scroll"]["steps"], 1, "{found}");
+    assert_eq!(found["scroll"]["exhausted"], true, "{found}");
+    assert!(
+        found["hint"].as_str().unwrap().contains("reached its end"),
+        "{found}"
+    );
+    assert_eq!(find_scroll_calls(&f), 2);
+
+    let f = fixture_with(|st| st.semantic_large_page = true).await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Nonexistent widget" })).await;
+    assert_eq!(found["scroll"]["steps"], 4, "{found}");
+    assert_eq!(found["scroll"]["exhausted"], false, "{found}");
+    assert!(
+        found["hint"]
+            .as_str()
+            .unwrap()
+            .contains("call browser_find again"),
+        "{found}"
+    );
+    assert_eq!(find_scroll_calls(&f), 4);
+}
+
+#[tokio::test]
+async fn browser_find_with_scroll_false_never_scrolls() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_reveal_after_scrolls = Some(1);
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(
+        &f,
+        &target,
+        &tab,
+        json!({ "query": "Quarterly", "scroll": false }),
+    )
+    .await;
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "none", "{found}");
+    assert_eq!(found["scroll"]["performed"], false, "{found}");
+    assert!(
+        found["hint"].as_str().unwrap().contains("scroll=true"),
+        "{found}"
+    );
+    assert_eq!(find_scroll_calls(&f), 0);
+}
+
+#[tokio::test]
+async fn browser_find_output_stays_compact_and_bounded_by_max_matches() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.semantic_extra_rows = 400;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Ledger row" })).await;
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["total_matches"], 400, "{found}");
+    assert_eq!(found["matches"].as_array().unwrap().len(), 20, "{found}");
+    assert!(
+        found["snapshot"]["scanned_nodes"].as_u64().unwrap() > 0,
+        "{found}"
+    );
+    let size = serde_json::to_vec(&found).unwrap().len();
+    assert!(size <= 2_048, "default find output is {size} bytes");
+
+    let found = find(
+        &f,
+        &target,
+        &tab,
+        json!({ "query": "Ledger row", "max_matches": 50 }),
+    )
+    .await;
+    let returned = found["matches"].as_array().unwrap().len();
+    assert!(returned <= 50, "{found}");
+    let size = serde_json::to_vec(&found).unwrap().len();
+    assert!(
+        size <= 2_048,
+        "max_matches=50 find output is {size} bytes for {returned} matches"
+    );
+}
+
+#[tokio::test]
+async fn browser_find_output_stays_bounded_despite_long_container_metadata() {
+    // A page controls the container's tag and role, so a verbose one can make
+    // them arbitrarily long; clipping keeps even a single-match answer under
+    // the 2 KB contract.
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_reveal_after_scrolls = Some(1);
+        st.find_container_role = "x".repeat(4_000);
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Quarterly report" })).await;
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "exact", "{found}");
+    assert_eq!(found["matches"].as_array().unwrap().len(), 1, "{found}");
+    let size = serde_json::to_vec(&found).unwrap().len();
+    assert!(
+        size <= 2_048,
+        "find output with a long container role is {size} bytes"
+    );
+    let role = found["scroll"]["container"]["role"]
+        .as_str()
+        .expect("container");
+    assert!(
+        role.chars().count() <= 32,
+        "container role not clipped: {} chars",
+        role.chars().count()
+    );
+
+    // Zero matches with the same container: the answer is bounded too.
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_scroll_limit = 1;
+        st.find_container_role = "y".repeat(4_000);
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Nonexistent widget" })).await;
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "none", "{found}");
+    assert_eq!(found["matches"].as_array().unwrap().len(), 0, "{found}");
+    let size = serde_json::to_vec(&found).unwrap().len();
+    assert!(
+        size <= 2_048,
+        "empty find output with a long container role is {size} bytes"
+    );
+}
+
+#[tokio::test]
+async fn browser_find_reaches_matches_the_display_budget_cuts_from_get_browser_state() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.semantic_extra_rows = 400;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    // The display budget (300) leaves the last offscreen rows out of an
+    // unqueried snapshot...
+    let snap = semantic_snapshot(&f, &target, &tab).await;
+    assert!(
+        snap["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["name"] != "Ledger row 399"),
+        "fixture no longer exercises the display budget"
+    );
+    // ...and browser_find still finds them without scrolling.
+    let found = find(&f, &target, &tab, json!({ "query": "Ledger row 399" })).await;
+    assert_eq!(found["match"], "exact", "{found}");
+    assert_eq!(found["matches"][0]["name"], "Ledger row 399", "{found}");
+    assert_eq!(found["matches"][0]["visibility"], "offscreen", "{found}");
+    assert_eq!(find_scroll_calls(&f), 0);
+}
+
+#[tokio::test]
+async fn browser_find_reports_partial_matches_when_nothing_contains_the_query() {
+    let f = fixture_with(|st| {
+        st.semantic_large_page = true;
+        st.find_scroll_limit = 0;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let found = find(&f, &target, &tab, json!({ "query": "Reply draft" })).await;
+    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["match"], "partial", "{found}");
+    assert_eq!(found["scroll"]["exhausted"], true, "{found}");
+    assert!(
+        found["hint"]
+            .as_str()
+            .unwrap()
+            .contains("some of its words"),
+        "{found}"
+    );
+    assert!(found["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["name"] == "Reply"));
+}
+
+#[tokio::test]
+async fn browser_find_refuses_unknown_tabs_and_stale_scope_refs() {
+    let f = fixture_with(|st| st.semantic_large_page = true).await;
+    let (target, tab) = bind(&f).await;
+    let unknown = find(&f, &target, "tab-unknown", json!({ "query": "Reply" })).await;
+    assert_eq!(unknown["status"], "refused", "{unknown}");
+    assert_eq!(
+        unknown["refusal"]["code"], "browser_tab_not_found",
+        "{unknown}"
+    );
+
+    let stale = find(
+        &f,
+        &target,
+        &tab,
+        json!({ "query": "Reply", "scope_ref": "p999:1" }),
+    )
+    .await;
+    assert_eq!(stale["status"], "refused", "{stale}");
+    assert_eq!(stale["refusal"]["code"], "browser_ref_stale", "{stale}");
+    assert_eq!(find_scroll_calls(&f), 0);
+}
+
+#[tokio::test]
+async fn browser_find_schema_is_read_only_and_not_idempotent() {
+    let f = fixture().await;
+    let tool = BrowserFindTool::new(f.engine.clone());
+    let def = tool.def();
+    assert_eq!(def.name, "browser_find");
+    assert!(def.read_only);
+    assert!(!def.destructive);
+    assert!(!def.idempotent);
+    assert!(!def.open_world);
+    assert_eq!(
+        def.input_schema["required"],
+        json!(["target_id", "tab_id", "query"])
+    );
+    assert_eq!(def.input_schema["properties"]["scroll"]["default"], true);
+    assert_eq!(def.input_schema["properties"]["max_matches"]["default"], 20);
 }

@@ -772,6 +772,7 @@ mod tests {
             "browser_set_input_files",
             "browser_download",
             "browser_pointer",
+            "browser_find",
             "start_session",
             "get_session",
             "list_sessions",
