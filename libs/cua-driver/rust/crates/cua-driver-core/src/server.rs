@@ -698,6 +698,7 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
             | "browser_set_input_files"
             | "browser_download"
             | "browser_pointer"
+            | "browser_find"
     ) {
         return ToolRefusalCode::None;
     }

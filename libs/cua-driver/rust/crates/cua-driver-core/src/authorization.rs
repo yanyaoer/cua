@@ -240,6 +240,7 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "list_windows",
     "debug_window_info",
     "get_browser_state",
+    "browser_find",
     "browser_dialog[action=inspect]",
     "page[action=get_text|query_dom]",
     "zoom",
@@ -357,6 +358,7 @@ const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
     "browser_type",
     "browser_select",
     "browser_pointer",
+    "browser_find[scroll=true]",
 ];
 const BROWSER_BOUND_INPUT_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
@@ -784,6 +786,7 @@ pub fn enforcement_adapters_for_call(
             | "list_windows"
             | "debug_window_info"
             | "get_browser_state"
+            | "browser_find"
             | "zoom"
             | "start_recording"
     ) || (tool == "page"
@@ -853,7 +856,10 @@ pub fn enforcement_adapters_for_call(
         add("browser_unbounded_script");
     }
 
-    if BROWSER_BOUND_INPUT_OPERATIONS.contains(&tool) {
+    // browser_find scrolls the page unless scroll=false, which is a pure read.
+    if BROWSER_BOUND_INPUT_OPERATIONS.contains(&tool)
+        || (tool == "browser_find" && args.get("scroll").and_then(Value::as_bool) != Some(false))
+    {
         add("browser_bound_input");
     }
 
@@ -964,6 +970,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "agent_display"
         | "start_recording"
         | "get_browser_state"
+        | "browser_find"
         | "browser_prepare"
         | "browser_navigate"
         | "browser_motion_policy"
@@ -1084,6 +1091,7 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
         | "list_windows"
         | "debug_window_info"
         | "get_browser_state"
+        | "browser_find"
         | "zoom"
         | "clipboard_read" => RiskAssessment {
             class: RiskClass::R2,
@@ -1584,6 +1592,27 @@ mod tests {
         );
         assert_eq!(isolated.class, RiskClass::R1);
         assert_eq!(isolated.enforcement, RiskEnforcement::Active);
+    }
+
+    #[test]
+    fn browser_find_is_r2_observation_and_bound_input_only_when_it_may_scroll() {
+        let risk = advertised_risk_for("browser_find");
+        assert_eq!(risk.class, RiskClass::R2);
+        assert_eq!(risk.enforcement, RiskEnforcement::Active);
+        let ids = |args: serde_json::Value| {
+            enforcement_adapters_for_call("browser_find", &args)
+                .iter()
+                .map(|adapter| adapter.id)
+                .collect::<Vec<_>>()
+        };
+        let scrolling =
+            ids(serde_json::json!({"target_id": "t", "tab_id": "tab", "query": "Save"}));
+        assert!(scrolling.contains(&"private_observation"), "{scrolling:?}");
+        assert!(scrolling.contains(&"browser_bound_input"), "{scrolling:?}");
+        let read_only = ids(
+            serde_json::json!({"target_id": "t", "tab_id": "tab", "query": "Save", "scroll": false}),
+        );
+        assert_eq!(read_only, vec!["private_observation"]);
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub(crate) const SEMANTIC_COMPUTED_STYLES: &[&str] = &[
     "overflow-y",
 ];
 pub(crate) const DEFAULT_SEMANTIC_NODE_BUDGET: usize = 300;
+/// How many query candidates `browser_find` pages through, kept apart from
+/// the display budget above so `get_browser_state` responses stay the size
+/// they are while a find is never cut by it.
+pub(crate) const SEMANTIC_SCAN_BUDGET: usize = 5_000;
 const NEAR_VIEWPORT_MARGIN: f64 = 1_000.0;
 const MAX_SEMANTIC_TEXT_CHARS: usize = 1_000;
 
@@ -1073,6 +1077,14 @@ fn scoped_indices(
         .collect()
 }
 
+/// Whether `query` (trimmed, case-insensitive) is a substring of the node's
+/// role, accessible name or value: the matches `browser_find` reports as
+/// exact, as opposed to ones that share only some of the query's terms.
+pub(crate) fn node_matches_query(node: &SemanticNode, query: &str) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    !query.is_empty() && node_contains_query(node, &query)
+}
+
 fn node_contains_query(node: &SemanticNode, query: &str) -> bool {
     node.role.to_ascii_lowercase().contains(query)
         || node
@@ -1085,7 +1097,7 @@ fn node_contains_query(node: &SemanticNode, query: &str) -> bool {
             .is_some_and(|value| value.to_ascii_lowercase().contains(query))
 }
 
-fn query_score(node: &SemanticNode, query: &str) -> usize {
+pub(crate) fn query_score(node: &SemanticNode, query: &str) -> usize {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
         return 0;
