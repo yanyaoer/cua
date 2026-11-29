@@ -792,7 +792,11 @@ mod tests {
         for value in ["0", "no"] {
             let bridge = start_from(&path, Some(OsStr::new(value))).expect("a bridge");
             std::thread::sleep(Duration::from_millis(200));
-            assert!(!socket.exists(), "LISTEN={value} bound {}", socket.display());
+            assert!(
+                !socket.exists(),
+                "LISTEN={value} bound {}",
+                socket.display()
+            );
             assert!(
                 !socket.parent().unwrap().exists(),
                 "LISTEN={value} prepared the socket directory"
@@ -830,7 +834,11 @@ mod tests {
             BrowserRefusalCode::BrowserRouteUnavailable
         );
         assert_eq!(
-            bridge.hook_discover_existing(7).unwrap_err().detail.unwrap()["reason"],
+            bridge
+                .hook_discover_existing(7)
+                .unwrap_err()
+                .detail
+                .unwrap()["reason"],
             "extension_host_not_connected"
         );
     }
@@ -848,7 +856,11 @@ mod tests {
             BrowserRefusalCode::BrowserRouteUnavailable
         );
         assert_eq!(
-            bridge.hook_discover_existing(7).unwrap_err().detail.unwrap()["reason"],
+            bridge
+                .hook_discover_existing(7)
+                .unwrap_err()
+                .detail
+                .unwrap()["reason"],
             "extension_bridge_disabled"
         );
     }
