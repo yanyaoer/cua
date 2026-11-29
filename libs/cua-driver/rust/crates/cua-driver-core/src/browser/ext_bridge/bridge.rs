@@ -368,6 +368,15 @@ impl Bridge {
         )
     }
 
+    /// `standalone_trusted_input_background_limitation`: none. Through the
+    /// extension, trusted input is `chrome.debugger`'s Input domain on the
+    /// owned tab, which activates no window and switches no tab (#550 R0 1a);
+    /// Core lifted the foreground requirement under the bridge
+    /// (note_24071815). The page may see a short `visibilitychange`.
+    pub fn hook_trusted_input_background(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The refusal of every DevTools port path (ADR D1). Not
     /// `browser_requires_setup`: callers read that as "set one up".
     fn ports_closed(&self, why: &str) -> BrowserRefusal {
