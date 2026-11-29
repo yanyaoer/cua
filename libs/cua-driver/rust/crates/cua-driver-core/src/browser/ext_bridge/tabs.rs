@@ -25,6 +25,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -56,16 +57,55 @@ pub struct TabOwners {
 struct Inner {
     owners: HashMap<u64, Owner>,
     /// Popup -> opener for popups whose opener had no owner when
-    /// `tab.opened` arrived. The extension can report a popup of a tab
-    /// before its `tab.open` response (it waits for the debugger attach
-    /// before answering), so the opener may be about to be recorded: the
-    /// relation is kept and resolved by [`TabOwners::record`].
+    /// `tab.opened` arrived while a `tab.open` was unresolved. The extension
+    /// can report a popup of a tab before its `tab.open` response (it waits
+    /// for the debugger attach before answering), so the opener may be about
+    /// to be recorded: the relation is kept and resolved by
+    /// [`TabOwners::finish_open`]. A pending popup is visible to nobody.
     pending: HashMap<u64, u64>,
+    /// `tab.open` calls not resolved yet, by ticket: `None` while in flight,
+    /// the end of the grace period once the caller gave up waiting
+    /// ([`TabOwners::abandon_open`]). While any is unresolved, a popup of an
+    /// unowned tab is pending; when none is, pending popups become shared.
+    opens: HashMap<u64, Option<Instant>>,
+    next_ticket: u64,
 }
 
+/// How long a `tab.open` the driver stopped waiting for still holds popups
+/// of unowned tabs back. Its late answer still retires the tab after this.
+pub const ABANDONED_OPEN_GRACE: Duration = Duration::from_secs(60);
+
 impl Inner {
-    /// Gives `owner` to `tab` and to every pending popup below it.
-    fn assign(&mut self, tab: u64, owner: Owner) {
+    /// Drops abandoned opens past their grace; with no open left, pending
+    /// popups become shared.
+    fn settle(&mut self, now: Instant) {
+        self.opens
+            .retain(|_, deadline| deadline.map_or(true, |deadline| deadline > now));
+        if self.opens.is_empty() {
+            self.pending.clear();
+        }
+    }
+
+    /// Pending popups below `tab` become shared.
+    fn release(&mut self, tab: u64) {
+        let mut queue = vec![tab];
+        while let Some(opener) = queue.pop() {
+            let children: Vec<u64> = self
+                .pending
+                .iter()
+                .filter(|(_, parent)| **parent == opener)
+                .map(|(child, _)| *child)
+                .collect();
+            for child in children {
+                self.pending.remove(&child);
+                queue.push(child);
+            }
+        }
+    }
+    /// Gives `owner` to `tab` and to every pending popup below it; returns
+    /// the tabs it gave it to, `tab` first.
+    fn assign(&mut self, tab: u64, owner: Owner) -> Vec<u64> {
+        let mut assigned = vec![tab];
         let mut queue = vec![tab];
         self.owners.insert(tab, owner.clone());
         while let Some(opener) = queue.pop() {
@@ -78,13 +118,16 @@ impl Inner {
             for child in children {
                 self.pending.remove(&child);
                 self.owners.insert(child, owner.clone());
+                assigned.push(child);
                 queue.push(child);
             }
         }
+        assigned
     }
 }
 
 impl TabOwners {
+    #[cfg(test)]
     pub fn record(&self, tab: u64, session: &str) {
         self.inner
             .lock()
@@ -92,14 +135,64 @@ impl TabOwners {
             .assign(tab, Owner::Session(session.to_owned()));
     }
 
+    /// A `tab.open` is about to be sent; returns its ticket.
+    pub(crate) fn begin_open(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_ticket += 1;
+        let ticket = inner.next_ticket;
+        inner.opens.insert(ticket, None);
+        ticket
+    }
+
+    /// The driver stopped waiting for the open `ticket` (timeout): its
+    /// answer may still come, so popups of unowned tabs stay held back for
+    /// [`ABANDONED_OPEN_GRACE`].
+    pub(crate) fn abandon_open(&self, ticket: u64) {
+        self.abandon_open_until(ticket, Instant::now() + ABANDONED_OPEN_GRACE);
+    }
+
+    fn abandon_open_until(&self, ticket: u64, deadline: Instant) {
+        if let Some(slot) = self.inner.lock().unwrap().opens.get_mut(&ticket) {
+            *slot = Some(deadline);
+        }
+    }
+
+    /// The open `ticket` ended. `tab` is the tab it created, if any:
+    /// `owner` takes it and its pending popups (returned, `tab` first);
+    /// with no owner they are shared.
+    pub(crate) fn finish_open(
+        &self,
+        ticket: u64,
+        tab: Option<u64>,
+        owner: Option<Owner>,
+    ) -> Vec<u64> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.opens.remove(&ticket);
+        let assigned = match (tab, owner) {
+            (Some(tab), Some(owner)) => inner.assign(tab, owner),
+            (Some(tab), None) => {
+                inner.release(tab);
+                Vec::new()
+            }
+            (None, _) => Vec::new(),
+        };
+        inner.settle(Instant::now());
+        assigned
+    }
+
     pub fn owner(&self, tab: u64) -> Option<Owner> {
         self.inner.lock().unwrap().owners.get(&tab).cloned()
     }
 
     /// Shared tabs are visible to every session, owned ones only to their
-    /// session, retired ones to nobody.
+    /// session, retired and pending ones to nobody.
     pub fn visible_to(&self, tab: u64, session: &str) -> bool {
-        match self.owner(tab) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.settle(Instant::now());
+        if inner.pending.contains_key(&tab) {
+            return false;
+        }
+        match inner.owners.get(&tab) {
             None => true,
             Some(Owner::Session(owner)) => owner == session,
             Some(Owner::Retired) => false,
@@ -140,20 +233,24 @@ impl TabOwners {
         let mut inner = self.inner.lock().unwrap();
         inner.owners.remove(&tab);
         inner.pending.remove(&tab);
-        inner.pending.retain(|_, opener| *opener != tab);
+        inner.release(tab);
     }
 
-    /// A popup takes its opener's owner; a popup of a shared tab stays
-    /// shared. An opener with no owner yet may be a `browser_tab open`
-    /// still waiting for its response: the popup takes the owner when
-    /// [`record`](Self::record) gives one to the opener.
+    /// A popup takes its opener's owner. An opener with no owner while a
+    /// `tab.open` is unresolved may be that open's tab: the popup is pending
+    /// (visible to nobody) until [`finish_open`](Self::finish_open) settles
+    /// it. Otherwise a popup of a shared tab stays shared.
     pub fn inherit(&self, tab: u64, opener: u64) {
         let mut inner = self.inner.lock().unwrap();
+        inner.settle(Instant::now());
         match inner.owners.get(&opener).cloned() {
-            Some(owner) => inner.assign(tab, owner),
-            None => {
+            Some(owner) => {
+                inner.assign(tab, owner);
+            }
+            None if !inner.opens.is_empty() => {
                 inner.pending.insert(tab, opener);
             }
+            None => {}
         }
     }
 }
@@ -261,18 +358,56 @@ mod tests {
     #[test]
     fn a_popup_reported_before_its_openers_owner_takes_it_when_recorded() {
         let owners = TabOwners::default();
+        let open = owners.begin_open();
         // tab.opened for 3 (and its own popup 4) before tab.open of 2 answers.
         owners.inherit(3, 2);
         owners.inherit(4, 3);
         assert_eq!(owners.owner(3), None);
-        owners.record(2, "a");
+        assert!(!owners.visible_to(3, "a") && !owners.visible_to(3, "b"));
+        let a = Some(Owner::Session("a".into()));
+        assert_eq!(owners.finish_open(open, Some(2), a), vec![2, 3, 4]);
         assert_eq!(owners.owned_by("a"), vec![2, 3, 4]);
         assert!(!owners.visible_to(3, "b") && !owners.visible_to(4, "b"));
+        assert!(owners.visible_to(3, "a"));
         // An opener that closes before it is recorded leaves its popup shared.
+        let open = owners.begin_open();
         owners.inherit(6, 5);
         owners.forget(5);
-        owners.record(5, "b");
+        assert!(owners.visible_to(6, "b"));
+        owners.finish_open(open, Some(5), Some(Owner::Session("b".into())));
         assert_eq!(owners.owner(6), None);
+    }
+
+    #[test]
+    fn popups_of_unowned_tabs_wait_only_while_an_open_is_unresolved() {
+        let owners = TabOwners::default();
+        // No open in flight: a popup of an unowned tab is shared at once.
+        owners.inherit(3, 1);
+        assert!(owners.visible_to(3, "b"));
+        let open = owners.begin_open();
+        owners.inherit(5, 4);
+        assert!(!owners.visible_to(5, "a") && !owners.visible_to(5, "b"));
+        // The caller gave up (timeout): still held back during the grace.
+        owners.abandon_open_until(open, Instant::now() + Duration::from_secs(3600));
+        assert!(!owners.visible_to(5, "b"));
+        // Past the grace, popups of unowned tabs are shared again...
+        owners.abandon_open_until(open, Instant::now());
+        assert!(owners.visible_to(5, "b"));
+        // ...and a late answer still retires the tab it opened.
+        assert_eq!(
+            owners.finish_open(open, Some(4), Some(Owner::Retired)),
+            vec![4]
+        );
+        assert!(!owners.visible_to(4, "a") && !owners.visible_to(4, "b"));
+        // A shared open (no owner) releases its pending popups at once even
+        // while another open is still in flight.
+        let other = owners.begin_open();
+        let shared = owners.begin_open();
+        owners.inherit(8, 7);
+        assert!(!owners.visible_to(8, "b"));
+        assert!(owners.finish_open(shared, Some(7), None).is_empty());
+        assert!(owners.visible_to(8, "b"));
+        owners.finish_open(other, None, None);
     }
 
     #[test]
