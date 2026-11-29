@@ -44,7 +44,7 @@ pub enum Owner {
 /// Tab ownership of one extension endpoint. Tabs with no entry are shared.
 #[derive(Default)]
 pub struct TabOwners {
-    map: StdMutex<HashMap<u64, Owner>>,
+    inner: StdMutex<Inner>,
     /// Held for writing while `tab.open` is in flight and its owner is not
     /// recorded yet, for reading while `Target.getTargets` or `tab.list`
     /// (`browser_tab list`) lists tabs: a bind or list in another session
@@ -52,16 +52,48 @@ pub struct TabOwners {
     pub(crate) enumeration: tokio::sync::RwLock<()>,
 }
 
+#[derive(Default)]
+struct Inner {
+    owners: HashMap<u64, Owner>,
+    /// Popup -> opener for popups whose opener had no owner when
+    /// `tab.opened` arrived. The extension can report a popup of a tab
+    /// before its `tab.open` response (it waits for the debugger attach
+    /// before answering), so the opener may be about to be recorded: the
+    /// relation is kept and resolved by [`TabOwners::record`].
+    pending: HashMap<u64, u64>,
+}
+
+impl Inner {
+    /// Gives `owner` to `tab` and to every pending popup below it.
+    fn assign(&mut self, tab: u64, owner: Owner) {
+        let mut queue = vec![tab];
+        self.owners.insert(tab, owner.clone());
+        while let Some(opener) = queue.pop() {
+            let children: Vec<u64> = self
+                .pending
+                .iter()
+                .filter(|(_, parent)| **parent == opener)
+                .map(|(child, _)| *child)
+                .collect();
+            for child in children {
+                self.pending.remove(&child);
+                self.owners.insert(child, owner.clone());
+                queue.push(child);
+            }
+        }
+    }
+}
+
 impl TabOwners {
     pub fn record(&self, tab: u64, session: &str) {
-        self.map
+        self.inner
             .lock()
             .unwrap()
-            .insert(tab, Owner::Session(session.to_owned()));
+            .assign(tab, Owner::Session(session.to_owned()));
     }
 
     pub fn owner(&self, tab: u64) -> Option<Owner> {
-        self.map.lock().unwrap().get(&tab).cloned()
+        self.inner.lock().unwrap().owners.get(&tab).cloned()
     }
 
     /// Shared tabs are visible to every session, owned ones only to their
@@ -76,9 +108,10 @@ impl TabOwners {
 
     pub fn owned_by(&self, session: &str) -> Vec<u64> {
         let mut tabs: Vec<u64> = self
-            .map
+            .inner
             .lock()
             .unwrap()
+            .owners
             .iter()
             .filter(|(_, owner)| **owner == Owner::Session(session.to_owned()))
             .map(|(tab, _)| *tab)
@@ -89,9 +122,9 @@ impl TabOwners {
 
     /// Marks every tab of `session` retired and returns them, for closing.
     pub fn retire_session(&self, session: &str) -> Vec<u64> {
-        let mut map = self.map.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         let mut tabs = Vec::new();
-        for (tab, owner) in map.iter_mut() {
+        for (tab, owner) in inner.owners.iter_mut() {
             if *owner == Owner::Session(session.to_owned()) {
                 *owner = Owner::Retired;
                 tabs.push(*tab);
@@ -102,17 +135,25 @@ impl TabOwners {
     }
 
     /// The tab is gone (`tab.closed`) or no longer the extension's
-    /// (`tab.detached`).
+    /// (`tab.detached`). Pending popups of it stay shared.
     pub fn forget(&self, tab: u64) {
-        self.map.lock().unwrap().remove(&tab);
+        let mut inner = self.inner.lock().unwrap();
+        inner.owners.remove(&tab);
+        inner.pending.remove(&tab);
+        inner.pending.retain(|_, opener| *opener != tab);
     }
 
     /// A popup takes its opener's owner; a popup of a shared tab stays
-    /// shared.
+    /// shared. An opener with no owner yet may be a `browser_tab open`
+    /// still waiting for its response: the popup takes the owner when
+    /// [`record`](Self::record) gives one to the opener.
     pub fn inherit(&self, tab: u64, opener: u64) {
-        let mut map = self.map.lock().unwrap();
-        if let Some(owner) = map.get(&opener).cloned() {
-            map.insert(tab, owner);
+        let mut inner = self.inner.lock().unwrap();
+        match inner.owners.get(&opener).cloned() {
+            Some(owner) => inner.assign(tab, owner),
+            None => {
+                inner.pending.insert(tab, opener);
+            }
         }
     }
 }
@@ -215,6 +256,23 @@ mod tests {
         owners.retire_session("a");
         owners.inherit(5, 2);
         assert_eq!(owners.owner(5), Some(Owner::Retired));
+    }
+
+    #[test]
+    fn a_popup_reported_before_its_openers_owner_takes_it_when_recorded() {
+        let owners = TabOwners::default();
+        // tab.opened for 3 (and its own popup 4) before tab.open of 2 answers.
+        owners.inherit(3, 2);
+        owners.inherit(4, 3);
+        assert_eq!(owners.owner(3), None);
+        owners.record(2, "a");
+        assert_eq!(owners.owned_by("a"), vec![2, 3, 4]);
+        assert!(!owners.visible_to(3, "b") && !owners.visible_to(4, "b"));
+        // An opener that closes before it is recorded leaves its popup shared.
+        owners.inherit(6, 5);
+        owners.forget(5);
+        owners.record(5, "b");
+        assert_eq!(owners.owner(6), None);
     }
 
     #[test]
