@@ -429,23 +429,91 @@ fn start_once() {
             return;
         }
     };
-    match super::config::load(&path) {
-        Ok(None) => {}
-        Ok(Some(config)) => {
-            if let Err(error) = run(&config) {
-                tracing::error!(target: "cua_driver::ext_bridge", "extension bridge listener failed: {error}");
-                install(Bridge::new(BridgeOptions {
-                    disabled_reason: Some(format!("listener failed: {error}")),
-                    ..BridgeOptions::default()
-                }));
-            }
-        }
+    let listen = std::env::var_os(LISTEN_ENV);
+    if let Some(bridge) = start_from(&path, listen.as_deref()) {
+        install(bridge);
+    }
+}
+
+/// Environment variable that keeps a driver process from listening on the
+/// bridge socket. A deployment that runs two driver processes from one
+/// install (one for the desktop, one for the browser) sets it to `0` in the
+/// process that must not serve the extension: the config file sits next to
+/// the shared executable, so both would otherwise listen, and the second
+/// would remove the first one's socket. The bridge is still installed in
+/// that process, so every DevTools-port path stays shut (ADR D1).
+pub const LISTEN_ENV: &str = "CUA_DRIVER_EXT_BRIDGE_LISTEN";
+
+/// What [`LISTEN_ENV`] asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenSetting {
+    /// Unset, empty or `1`: listen when a config file exists (the default).
+    Listen,
+    /// `0`: install the bridge without a socket.
+    Off,
+    /// Any other value. Treated as [`ListenSetting::Off`] (never steal the
+    /// socket on a typo) and reported as the reason.
+    Invalid(String),
+}
+
+/// Reads a [`LISTEN_ENV`] value.
+pub fn listen_setting(value: Option<&std::ffi::OsStr>) -> ListenSetting {
+    match value.map(|value| value.to_str()) {
+        None | Some(Some("" | "1")) => ListenSetting::Listen,
+        Some(Some("0")) => ListenSetting::Off,
+        Some(Some(other)) => ListenSetting::Invalid(other.to_owned()),
+        Some(None) => ListenSetting::Invalid(String::from("<not UTF-8>")),
+    }
+}
+
+/// The bridge for the config file at `path` and the [`LISTEN_ENV`] value
+/// `listen`, without installing it: `None` when the file does not exist;
+/// otherwise a bridge, listening only when the file is valid and `listen`
+/// allows it. A bridge that does not listen writes no status file (the
+/// listening process owns it) and refuses with a non-retryable
+/// `extension_bridge_disabled` saying why.
+#[cfg(target_os = "linux")]
+pub fn start_from(path: &std::path::Path, listen: Option<&std::ffi::OsStr>) -> Option<Arc<Bridge>> {
+    let config = match super::config::load(path) {
+        Ok(None) => return None,
+        Ok(Some(config)) => config,
         Err(error) => {
             tracing::error!(target: "cua_driver::ext_bridge", "{error}");
-            install(Bridge::new(BridgeOptions {
+            return Some(Bridge::new(BridgeOptions {
                 disabled_reason: Some(error.to_string()),
                 ..BridgeOptions::default()
             }));
+        }
+    };
+    let not_listening = |reason: String| {
+        tracing::info!(target: "cua_driver::ext_bridge", "extension bridge installed without a listener: {reason}");
+        Some(Bridge::new(BridgeOptions {
+            upload_roots: config.upload_roots.clone(),
+            status_path: None,
+            disabled_reason: Some(reason),
+        }))
+    };
+    match listen_setting(listen) {
+        ListenSetting::Listen => {}
+        ListenSetting::Off => {
+            return not_listening(format!(
+                "this driver process does not listen ({LISTEN_ENV}=0); another process serves the extension"
+            ))
+        }
+        ListenSetting::Invalid(value) => {
+            return not_listening(format!(
+                "{LISTEN_ENV} is {value:?}, not 0 or 1; not listening"
+            ))
+        }
+    }
+    match spawn(&config) {
+        Ok(bridge) => Some(bridge),
+        Err(error) => {
+            tracing::error!(target: "cua_driver::ext_bridge", "extension bridge listener failed: {error}");
+            Some(Bridge::new(BridgeOptions {
+                disabled_reason: Some(format!("listener failed: {error}")),
+                ..BridgeOptions::default()
+            }))
         }
     }
 }
@@ -454,9 +522,17 @@ fn start_once() {
 pub const STATUS_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Starts the listener and the runner thread that hands each verified host
-/// to the installed bridge.
+/// to the bridge, and installs that bridge.
 #[cfg(target_os = "linux")]
 pub fn run(config: &super::config::BridgeConfig) -> std::io::Result<Arc<Bridge>> {
+    let bridge = spawn(config)?;
+    install(bridge.clone());
+    Ok(bridge)
+}
+
+/// [`run`] without installing the bridge.
+#[cfg(target_os = "linux")]
+fn spawn(config: &super::config::BridgeConfig) -> std::io::Result<Arc<Bridge>> {
     use super::listener::{self, ListenerOptions};
     use super::peer::PeerPolicy;
 
@@ -475,7 +551,6 @@ pub fn run(config: &super::config::BridgeConfig) -> std::io::Result<Arc<Bridge>>
         status_path,
         disabled_reason: None,
     });
-    install(bridge.clone());
     let runner = bridge.clone();
     std::thread::Builder::new()
         .name("cua-ext-bridge-hosts".into())
@@ -670,6 +745,112 @@ mod tests {
         assert_eq!(status["hostConnected"], false);
         assert_eq!(status["installed"], false);
         assert_eq!(status["disabled"], "invalid config");
+    }
+
+    #[test]
+    fn listen_setting_reads_only_0_as_off() {
+        use std::ffi::OsStr;
+        assert_eq!(listen_setting(None), ListenSetting::Listen);
+        assert_eq!(listen_setting(Some(OsStr::new(""))), ListenSetting::Listen);
+        assert_eq!(listen_setting(Some(OsStr::new("1"))), ListenSetting::Listen);
+        assert_eq!(listen_setting(Some(OsStr::new("0"))), ListenSetting::Off);
+        assert_eq!(
+            listen_setting(Some(OsStr::new("false"))),
+            ListenSetting::Invalid("false".to_owned())
+        );
+    }
+
+    /// A config file in `dir` whose socket is `dir/sock/driver.sock`.
+    #[cfg(target_os = "linux")]
+    fn write_config(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        let socket = dir.join("sock").join("driver.sock");
+        let path = dir.join(super::super::config::CONFIG_FILE_NAME);
+        std::fs::write(
+            &path,
+            json!({
+                "extension_id": super::super::config::tests::test_extension_id(),
+                "socket_path": socket,
+                "upload_roots": ["/tmp/up"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        (path, socket)
+    }
+
+    /// Red check F1 (#550 s4c): with a config and `LISTEN=0` no socket is
+    /// bound (not even after a moment), yet the bridge is there and every
+    /// DevTools-port path stays shut. The same config without the variable
+    /// does bind, so the check is not passing for an unrelated reason.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listen_off_installs_the_bridge_without_a_socket() {
+        use std::ffi::OsStr;
+        let dir = tempfile::tempdir().unwrap();
+        let (path, socket) = write_config(dir.path());
+
+        for value in ["0", "no"] {
+            let bridge = start_from(&path, Some(OsStr::new(value))).expect("a bridge");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!socket.exists(), "LISTEN={value} bound {}", socket.display());
+            assert!(
+                !socket.parent().unwrap().exists(),
+                "LISTEN={value} prepared the socket directory"
+            );
+            let refusal = bridge.hook_discover_owned().unwrap_err();
+            assert_eq!(refusal.code, BrowserRefusalCode::BrowserRouteUnavailable);
+            assert_eq!(
+                bridge.hook_isolated_launch().code,
+                BrowserRefusalCode::BrowserRouteUnavailable
+            );
+            let refusal = bridge.hook_discover_existing(7).unwrap_err();
+            let detail = refusal.detail.expect("detail");
+            assert_eq!(detail["reason"], "extension_bridge_disabled");
+            assert_eq!(detail["retryable"], false);
+            assert!(
+                detail["extension_bridge"]["disabled"]
+                    .as_str()
+                    .unwrap()
+                    .contains(LISTEN_ENV),
+                "{detail}"
+            );
+            // The listening process owns the status file.
+            bridge.write_status();
+            assert!(!dir.path().join("sock").join(STATUS_FILE_NAME).exists());
+        }
+
+        let bridge = start_from(&path, None).expect("a bridge");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !socket.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(socket.exists(), "the default does not listen");
+        assert_eq!(
+            bridge.hook_discover_owned().unwrap_err().code,
+            BrowserRefusalCode::BrowserRouteUnavailable
+        );
+        assert_eq!(
+            bridge.hook_discover_existing(7).unwrap_err().detail.unwrap()["reason"],
+            "extension_host_not_connected"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_from_without_a_config_is_off_and_with_a_bad_one_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(super::super::config::CONFIG_FILE_NAME);
+        assert!(start_from(&path, None).is_none());
+        std::fs::write(&path, b"{").unwrap();
+        let bridge = start_from(&path, None).expect("a disabled bridge");
+        assert_eq!(
+            bridge.hook_discover_owned().unwrap_err().code,
+            BrowserRefusalCode::BrowserRouteUnavailable
+        );
+        assert_eq!(
+            bridge.hook_discover_existing(7).unwrap_err().detail.unwrap()["reason"],
+            "extension_bridge_disabled"
+        );
     }
 
     #[tokio::test]
