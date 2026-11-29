@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use super::frame::{parse_envelope, FrameType, MAX_TO_CHROME};
+use super::tabs::TabOwners;
 use crate::browser::cdp_ws::CdpConnection;
 use crate::browser::wire::{Wire, WireReceiver, WireSender};
 
@@ -145,6 +146,77 @@ impl Endpoint {
         Ok(Some(tab))
     }
 
+    /// Which session owns which tab of this extension (see [`super::tabs`]).
+    pub fn owners(&self) -> &Arc<TabOwners> {
+        &self.state.owners
+    }
+
+    /// Opens a tab for `session` (`tab.open`) and records it as that
+    /// session's before any `Target.getTargets` can list it.
+    pub async fn open_tab(&self, session: &str, url: &str, active: bool) -> Result<u64, String> {
+        let _listing = self.state.owners.enumeration.write().await;
+        let opened = self
+            .state
+            .request(
+                "tab.open",
+                None,
+                Some(json!({"url": url, "active": active})),
+            )
+            .await
+            .map_err(|failure| failure.to_string())?;
+        let tab = opened
+            .get("tab")
+            .and_then(Value::as_u64)
+            .or_else(|| opened.as_u64())
+            .ok_or_else(|| "tab.open returned no tab id".to_owned())?;
+        self.state.owners.record(tab, session);
+        Ok(tab)
+    }
+
+    /// Closes a tab (`tab.close`). A tab that is already gone counts as
+    /// closed.
+    pub async fn close_tab(&self, tab: u64) -> Result<(), String> {
+        let result = self.state.request("tab.close", Some(tab), None).await;
+        match result {
+            Ok(_) => {}
+            Err(failure) if failure.message.starts_with("tab_gone:") => {}
+            Err(failure) => return Err(failure.to_string()),
+        }
+        self.state.owners.forget(tab);
+        Ok(())
+    }
+
+    /// The extension's own tabs (`tab.list`).
+    pub async fn list_tabs(&self) -> Result<Vec<TabInfo>, String> {
+        let tabs = self
+            .state
+            .tab_list()
+            .await
+            .map_err(|failure| failure.to_string())?;
+        Ok(tabs
+            .into_iter()
+            .map(|entry| TabInfo {
+                tab: entry.tab,
+                window: entry.window,
+                url: entry.url,
+                title: entry.title,
+            })
+            .collect())
+    }
+
+    /// The browser window a tab is in (`window.bounds`).
+    pub async fn window_of(&self, tab: u64) -> Result<i64, String> {
+        let value = self
+            .state
+            .request("window.bounds", Some(tab), None)
+            .await
+            .and_then(|value| bounds_of(&value))
+            .map_err(|failure| failure.to_string())?;
+        value["window"]
+            .as_i64()
+            .ok_or_else(|| "window.bounds returned no window".to_owned())
+    }
+
     /// Extension requests still waiting for a `res`.
     #[cfg(test)]
     pub(crate) fn pending_len(&self) -> usize {
@@ -170,6 +242,7 @@ pub fn connect(host: Wire, options: EndpointOptions) -> Endpoint {
         next_req_id: AtomicU64::new(1),
         cdp: StdMutex::new(Weak::new()),
         closed: AtomicBool::new(false),
+        owners: Arc::new(TabOwners::default()),
     });
     let cdp_wire = Wire {
         sender: Box::new(EndpointSender {
@@ -182,6 +255,15 @@ pub fn connect(host: Wire, options: EndpointOptions) -> Endpoint {
     conn.restrict_to_existing_profile();
     tokio::spawn(pump(receiver, emit_rx, state.clone(), out_tx));
     Endpoint { conn, state }
+}
+
+/// One `tab.list` entry, as [`Endpoint::list_tabs`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    pub tab: u64,
+    pub window: i64,
+    pub url: String,
+    pub title: String,
 }
 
 fn text_stream(rx: mpsc::UnboundedReceiver<String>) -> WireReceiver {
@@ -361,6 +443,7 @@ struct State {
     /// The translated connection, registered for dialog-session state.
     cdp: StdMutex<Weak<CdpConnection>>,
     closed: AtomicBool,
+    owners: Arc<TabOwners>,
 }
 
 impl State {
@@ -513,6 +596,7 @@ impl State {
                     return;
                 };
                 self.unregister_dialog_session(tab);
+                self.owners.forget(tab);
                 let reason = value
                     .get("params")
                     .and_then(|params| params.get("reason"))
@@ -527,6 +611,18 @@ impl State {
                 }
                 let frame = json!({"method": "Target.detachedFromTarget", "params": params});
                 let _ = out.send(frame.to_string());
+            }
+            "tab.opened" => {
+                // A popup of an owned tab (spec §6): it belongs to whoever
+                // owns its opener. It is attached on first use.
+                let opener = value
+                    .get("params")
+                    .and_then(|params| params.get("opener"))
+                    .or_else(|| value.get("opener"))
+                    .and_then(Value::as_u64);
+                if let (Some(tab), Some(opener)) = (tab, opener) {
+                    self.owners.inherit(tab, opener);
+                }
             }
             "host.error" => {
                 let params = value.get("params").cloned().unwrap_or(Value::Null);
@@ -661,6 +757,8 @@ impl EndpointSender {
     }
 
     async fn get_targets(&self) -> Result<Value, Failure> {
+        // Waits for a `tab.open` in flight to record its owner.
+        let _listing = self.state.owners.enumeration.read().await;
         let tabs = self.state.tab_list().await?;
         Ok(json!({
             "targetInfos": tabs.iter().map(TabEntry::target_info).collect::<Vec<_>>(),

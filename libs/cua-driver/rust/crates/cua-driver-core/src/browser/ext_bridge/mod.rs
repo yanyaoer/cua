@@ -29,6 +29,8 @@ pub mod host;
 pub mod listener;
 #[cfg(target_os = "linux")]
 pub mod peer;
+pub mod tab_tool;
+pub mod tabs;
 
 #[cfg(test)]
 mod engine_tests;
@@ -69,6 +71,8 @@ mod tests {
             ("host.rs", include_str!("host.rs")),
             ("listener.rs", include_str!("listener.rs")),
             ("peer.rs", include_str!("peer.rs")),
+            ("tab_tool.rs", include_str!("tab_tool.rs")),
+            ("tabs.rs", include_str!("tabs.rs")),
         ];
         // Built at run time so this file does not match itself.
         let banned: Vec<String> = [
