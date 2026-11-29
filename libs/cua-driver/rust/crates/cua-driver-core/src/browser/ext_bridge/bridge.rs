@@ -409,6 +409,42 @@ pub async fn dial(url: &str, open_tab: bool) -> anyhow::Result<Arc<CdpConnection
     Ok(conn)
 }
 
+/// The live endpoint behind an extension endpoint URL: its bridge exists,
+/// a host is connected, and it is still the extension instance the URL was
+/// proven against. `None` otherwise, and for every non-bridge URL.
+pub(crate) fn endpoint_for_url(url: &str) -> Option<Endpoint> {
+    let (id, instance) = parse_url(url)?;
+    let bridge = registry()
+        .lock()
+        .unwrap()
+        .get(&id)
+        .and_then(Weak::upgrade)?;
+    let host = bridge.host.lock().unwrap();
+    host.as_ref()
+        .filter(|host| !host.endpoint.is_closed() && host.info.instance == instance)
+        .map(|host| host.endpoint.clone())
+}
+
+/// The connected endpoint of every bridge in this process (one in
+/// production), for the session-end cleanup.
+pub(crate) fn live_endpoints() -> Vec<Endpoint> {
+    let bridges: Vec<Arc<Bridge>> = registry()
+        .lock()
+        .unwrap()
+        .values()
+        .filter_map(Weak::upgrade)
+        .collect();
+    bridges
+        .iter()
+        .filter_map(|bridge| {
+            let host = bridge.host.lock().unwrap();
+            host.as_ref()
+                .filter(|host| !host.endpoint.is_closed())
+                .map(|host| host.endpoint.clone())
+        })
+        .collect()
+}
+
 /// Starts the bridge from the config file next to the executable. Does
 /// nothing when the file does not exist. Linux-only; other platforms never
 /// install a bridge.

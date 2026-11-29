@@ -150,6 +150,29 @@ impl Extension {
             .expect("the endpoint is alive");
     }
 
+    /// Pushes one extension event with extra top-level fields.
+    fn send_event_with(&self, event: &str, tab: u64, extra: Value) {
+        let mut frame = json!({"v": 1, "t": "evt", "ev": event, "tab": tab});
+        for (key, value) in extra.as_object().expect("extra fields") {
+            frame[key] = value.clone();
+        }
+        self.inject
+            .as_ref()
+            .expect("the extension is alive")
+            .send(frame.to_string())
+            .expect("the endpoint is alive");
+    }
+
+    /// Adds a tab the extension owns without the driver asking (a popup),
+    /// not attached yet.
+    fn add_tab(&self) -> u64 {
+        let mut model = self.tabs.lock().unwrap();
+        model.next += 1;
+        let tab = model.next;
+        model.tabs.push(tab_entry(tab, false));
+        tab
+    }
+
     /// Marks a tab as no longer attachable, as `tab.detached` does.
     fn revoke(&self, tab: u64) {
         let mut model = self.tabs.lock().unwrap();
@@ -223,14 +246,27 @@ fn answer(
         }
         "tab.activate" => ok(json!({})),
         "tab.open" => {
-            let params = request.get("params").cloned().unwrap_or(Value::Null);
-            assert_eq!(params["url"], "about:blank");
-            assert_eq!(params["active"], true);
             let mut model = model.lock().unwrap();
             model.next += 1;
             let tab = model.next;
             model.tabs.push(tab_entry(tab, false));
             ok(json!({"tab": tab}))
+        }
+        "tab.close" => {
+            let tab = request["tab"].as_u64().unwrap_or(0);
+            let mut model = model.lock().unwrap();
+            let before = model.tabs.len();
+            model.tabs.retain(|entry| entry["tab"] != json!(tab));
+            if model.tabs.len() == before {
+                return Some(json!({
+                    "ok": false,
+                    "error": {"code": "tab_gone", "message": "tab no longer exists"},
+                }));
+            }
+            // chrome.tabs.onRemoved reports the closed tab (spec §6).
+            let _ = inject
+                .send(json!({"v": 1, "t": "evt", "ev": "tab.closed", "tab": tab}).to_string());
+            ok(json!({}))
         }
         "window.bounds" => ok(json!({
             "window": CDP_WINDOW,
@@ -1510,4 +1546,475 @@ async fn the_bridge_status_names_the_connected_host_and_the_whats_missing_case()
     assert_eq!(status["browserPid"], PID);
     assert_eq!(status["attached"], true);
     assert_eq!(status["owned"], 1);
+}
+
+// ── F1: browser_tab and per-session tab ownership ──────────────────────────
+
+use super::tab_tool::BrowserTabTool;
+
+async fn prepare_as(h: &Harness, session: &str) {
+    let result = BrowserPrepareTool::new(h.engine.clone())
+        .invoke(json!({
+            "pid": PID,
+            "window_id": WINDOW,
+            "session": session,
+            "_transport_session_id": TRANSPORT,
+            "strategy": {"kind": "existing_profile"},
+        }))
+        .await;
+    let prepared = structured(&result);
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+}
+
+async fn bind_as(h: &Harness, session: &str) -> (String, Value) {
+    let result = GetBrowserStateTool::new(h.engine.clone())
+        .invoke(json!({
+            "pid": PID,
+            "window_id": WINDOW,
+            "session": session,
+            "_transport_session_id": TRANSPORT,
+        }))
+        .await;
+    let bound = structured(&result);
+    assert_eq!(bound["status"], "ok", "bind must succeed: {bound}");
+    (bound["target_id"].as_str().unwrap().to_owned(), bound)
+}
+
+async fn tab_call(h: &Harness, session: &str, args: Value) -> crate::protocol::ToolResult {
+    let mut args = args;
+    args["session"] = json!(session);
+    BrowserTabTool::new(h.engine.clone()).invoke(args).await
+}
+
+async fn tab_as(h: &Harness, session: &str, args: Value) -> Value {
+    structured(&tab_call(h, session, args).await)
+}
+
+async fn click_as(h: &Harness, session: &str, target: &str, tab: &str) -> Value {
+    let result = BrowserClickTool::new(h.engine.clone())
+        .invoke(json!({
+            "target_id": target,
+            "tab_id": tab,
+            "session": session,
+            "x": 10,
+            "y": 20,
+            "delivery_mode": "foreground",
+        }))
+        .await;
+    structured(&result)
+}
+
+fn tab_ids(listed: &Value) -> Vec<String> {
+    listed["tabs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tabs in {listed}"))
+        .iter()
+        .map(|tab| tab["tab_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Two prepared sessions on one bridge; A has bound and opened one tab.
+async fn two_sessions(a: &str, b: &str) -> (Harness, String, String) {
+    let h = connected_harness(no_overrides());
+    prepare_as(&h, a).await;
+    prepare_as(&h, b).await;
+    let (target_a, _) = bind_as(&h, a).await;
+    let opened = tab_as(
+        &h,
+        a,
+        json!({"action": "open", "target_id": target_a, "url": "https://fixture.test/a"}),
+    )
+    .await;
+    assert_eq!(opened["status"], "ok", "{opened}");
+    let tab_a = opened["tab_id"].as_str().unwrap().to_owned();
+    (h, target_a, tab_a)
+}
+
+#[tokio::test]
+async fn session_b_cannot_list_bind_or_click_a_tab_session_a_opened() {
+    let (h, target_a, tab_a) = two_sessions("f1-list-a", "f1-list-b").await;
+    let opens: Vec<Value> = h
+        .extension
+        .frames()
+        .into_iter()
+        .filter(|frame| frame["op"] == "tab.open")
+        .collect();
+    assert_eq!(
+        opens.last().unwrap()["params"],
+        json!({"url": "https://fixture.test/a", "active": true})
+    );
+
+    // A sees the shared tab and its own; B, binding after A opened, only the
+    // shared one.
+    let listed_a = tab_as(
+        &h,
+        "f1-list-a",
+        json!({"action": "list", "target_id": target_a}),
+    )
+    .await;
+    assert_eq!(listed_a["status"], "ok", "{listed_a}");
+    assert_eq!(tab_ids(&listed_a).len(), 2, "{listed_a}");
+    assert!(tab_ids(&listed_a).contains(&tab_a), "{listed_a}");
+    let (target_b, bound_b) = bind_as(&h, "f1-list-b").await;
+    assert_eq!(bound_b["tabs"].as_array().unwrap().len(), 1, "{bound_b}");
+    let listed_b = tab_as(
+        &h,
+        "f1-list-b",
+        json!({"action": "list", "target_id": target_b}),
+    )
+    .await;
+    assert_eq!(tab_ids(&listed_b).len(), 1, "{listed_b}");
+    assert_eq!(listed_b["tabs"][0]["owned"], false, "{listed_b}");
+
+    // A tab id is a capability of its own session: B cannot use A's.
+    let clicked = click_as(&h, "f1-list-b", &target_b, &tab_a).await;
+    assert_eq!(clicked["status"], "refused", "{clicked}");
+    // A drives its tab.
+    let clicked = click_as(&h, "f1-list-a", &target_a, &tab_a).await;
+    assert_eq!(clicked["status"], "ok", "{clicked}");
+}
+
+#[tokio::test]
+async fn a_tab_attributed_after_b_bound_is_refused_for_b() {
+    let (h, target_a, _tab_a) = two_sessions("f1-late-a", "f1-late-b").await;
+    let opened_by_a = h.extension.tabs.lock().unwrap().next;
+    // A popup appears in tab.list before its tab.opened event arrives; B
+    // binds in between and mints a tab id for it as a shared tab.
+    let popup = h.extension.add_tab();
+    let (target_b, bound_b) = bind_as(&h, "f1-late-b").await;
+    let tabs_b = bound_b["tabs"].as_array().unwrap();
+    assert_eq!(tabs_b.len(), 2, "{bound_b}");
+    let popup_for_b = tabs_b
+        .iter()
+        .map(|tab| tab["tab_id"].as_str().unwrap().to_owned())
+        .find(|tab_id| {
+            h.engine
+                .store
+                .get_target("f1-late-b", &target_b)
+                .unwrap()
+                .tabs[tab_id]
+                .cdp_target_id
+                == super::endpoint::target_id(popup)
+        })
+        .expect("B minted the popup");
+    h.extension.send_event_with(
+        "tab.opened",
+        popup,
+        json!({"params": {"opener": opened_by_a}}),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let clicked = click_as(&h, "f1-late-b", &target_b, &popup_for_b).await;
+    assert_eq!(clicked["status"], "refused", "{clicked}");
+    assert_eq!(
+        clicked["refusal"]["code"], "browser_tab_not_found",
+        "{clicked}"
+    );
+    assert_eq!(
+        clicked["refusal"]["detail"]["reason"], "tab_not_owned_by_session",
+        "{clicked}"
+    );
+    let snap = structured(
+        &GetBrowserStateTool::new(h.engine.clone())
+            .invoke(json!({"target_id": target_b, "tab_id": popup_for_b, "session": "f1-late-b"}))
+            .await,
+    );
+    assert_eq!(snap["status"], "refused", "{snap}");
+    assert_eq!(
+        snap["refusal"]["detail"]["reason"], "tab_not_owned_by_session",
+        "{snap}"
+    );
+    let shot = tab_as(
+        &h,
+        "f1-late-b",
+        json!({"action": "screenshot", "target_id": target_b, "tab_id": popup_for_b}),
+    )
+    .await;
+    assert_eq!(
+        shot["refusal"]["detail"]["reason"], "tab_not_owned_by_session",
+        "{shot}"
+    );
+
+    // A's list picks the popup up as its own, and A can drive it.
+    let listed_a = tab_as(
+        &h,
+        "f1-late-a",
+        json!({"action": "list", "target_id": target_a}),
+    )
+    .await;
+    let popup_for_a = listed_a["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tab| tab["owned"] == true)
+        .map(|tab| tab["tab_id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        popup_for_a.len(),
+        2,
+        "A owns its tab and the popup: {listed_a}"
+    );
+    for tab in &popup_for_a {
+        let clicked = click_as(&h, "f1-late-a", &target_a, tab).await;
+        assert_eq!(clicked["status"], "ok", "{clicked}");
+    }
+}
+
+#[tokio::test]
+async fn browser_tab_screenshot_keeps_earlier_refs_live() {
+    let h = connected_harness(no_overrides());
+    prepare_as(&h, "f1-shot").await;
+    let (target, bound) = bind_as(&h, "f1-shot").await;
+    let tab = bound["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
+    let type_into = |input: String| {
+        let engine = h.engine.clone();
+        let target = target.clone();
+        let tab = tab.clone();
+        async move {
+            structured(
+                &BrowserTypeTool::new(engine)
+                    .invoke(json!({
+                        "target_id": target,
+                        "tab_id": tab,
+                        "ref": input,
+                        "text": "x",
+                        "session": "f1-shot",
+                    }))
+                    .await,
+            )
+        }
+    };
+    let snap = structured(
+        &GetBrowserStateTool::new(h.engine.clone())
+            .invoke(json!({"target_id": target, "tab_id": tab, "session": "f1-shot"}))
+            .await,
+    );
+    let input = ref_of(&snap, "Shadow Input");
+    let before = h.extension.cdp_methods().len();
+
+    let result = tab_call(
+        &h,
+        "f1-shot",
+        json!({"action": "screenshot", "target_id": target, "tab_id": tab}),
+    )
+    .await;
+    let shot = structured(&result);
+    assert_eq!(shot["status"], "ok", "{shot}");
+    assert_eq!(shot["screenshot"]["source"], "cdp_tab", "{shot}");
+    assert!(
+        matches!(
+            result.content.first(),
+            Some(crate::protocol::Content::Image { .. })
+        ),
+        "the PNG comes first"
+    );
+    let during: Vec<String> = h.extension.cdp_methods()[before..].to_vec();
+    assert!(
+        during
+            .iter()
+            .any(|method| method == "Page.captureScreenshot"),
+        "{during:?}"
+    );
+    for snapshotting in [
+        "DOM.getDocument",
+        "DOMSnapshot.captureSnapshot",
+        "Accessibility.getFullAXTree",
+    ] {
+        assert!(
+            !during.iter().any(|method| method == snapshotting),
+            "{snapshotting} in {during:?}"
+        );
+    }
+    let typed = type_into(input.clone()).await;
+    assert_eq!(
+        typed["status"], "ok",
+        "the ref survives the screenshot: {typed}"
+    );
+
+    // Control: a new snapshot does retire the ref.
+    let _ = structured(
+        &GetBrowserStateTool::new(h.engine.clone())
+            .invoke(json!({"target_id": target, "tab_id": tab, "session": "f1-shot"}))
+            .await,
+    );
+    let typed = type_into(input).await;
+    assert_eq!(typed["status"], "refused", "{typed}");
+    assert_eq!(typed["refusal"]["code"], "browser_ref_stale", "{typed}");
+}
+
+#[tokio::test]
+async fn close_only_closes_the_callers_tab() {
+    let (h, target_a, tab_a) = two_sessions("f1-close-a", "f1-close-b").await;
+    let (target_b, bound_b) = bind_as(&h, "f1-close-b").await;
+    let shared_b = bound_b["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
+    let listed_a = tab_as(
+        &h,
+        "f1-close-a",
+        json!({"action": "list", "target_id": target_a}),
+    )
+    .await;
+    let shared_a = listed_a["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["owned"] == false)
+        .map(|tab| tab["tab_id"].as_str().unwrap().to_owned())
+        .expect("the shared tab");
+
+    for (session, target, tab) in [
+        ("f1-close-b", &target_b, &shared_b),
+        ("f1-close-a", &target_a, &shared_a),
+    ] {
+        let refused = tab_as(
+            &h,
+            session,
+            json!({"action": "close", "target_id": target, "tab_id": tab}),
+        )
+        .await;
+        assert_eq!(refused["status"], "refused", "{refused}");
+        assert_eq!(
+            refused["refusal"]["detail"]["reason"], "tab_not_owned_by_session",
+            "{refused}"
+        );
+    }
+    assert_eq!(h.extension.count_op("tab.close"), 0);
+
+    let closed = tab_as(
+        &h,
+        "f1-close-a",
+        json!({"action": "close", "target_id": target_a, "tab_id": tab_a}),
+    )
+    .await;
+    assert_eq!(closed["status"], "ok", "{closed}");
+    assert_eq!(h.extension.count_op("tab.close"), 1);
+    let listed_a = tab_as(
+        &h,
+        "f1-close-a",
+        json!({"action": "list", "target_id": target_a}),
+    )
+    .await;
+    assert_eq!(tab_ids(&listed_a), vec![shared_a], "{listed_a}");
+    let listed_b = tab_as(
+        &h,
+        "f1-close-b",
+        json!({"action": "list", "target_id": target_b}),
+    )
+    .await;
+    assert_eq!(tab_ids(&listed_b), vec![shared_b], "{listed_b}");
+}
+
+async fn wait_for_closes(h: &Harness, want: usize) -> usize {
+    for _ in 0..100 {
+        if h.extension.count_op("tab.close") >= want {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    h.extension.count_op("tab.close")
+}
+
+#[tokio::test]
+async fn session_end_closes_owned_tabs_and_idle_keeps_them() {
+    use crate::session::{SessionClientKind, SessionTransport};
+    let session = "f1-end-a-SE";
+    let (h, _target_a, _tab_a) = two_sessions(session, "f1-end-b").await;
+    let owned = h.bridge_endpoint().owners().owned_by(session);
+    assert_eq!(owned.len(), 1);
+
+    crate::session::activate_session(
+        session,
+        None,
+        "f1-end-owner",
+        false,
+        SessionTransport::Daemon,
+        SessionClientKind::Direct,
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let evicted =
+        crate::session::evict_idle_with_prefix(std::time::Duration::from_millis(1), session);
+    assert_eq!(evicted, vec![session.to_owned()]);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        h.extension.count_op("tab.close"),
+        0,
+        "an idle sweep keeps the tabs"
+    );
+    assert_eq!(h.bridge_endpoint().owners().owned_by(session), owned);
+
+    crate::session::end_session(session);
+    assert_eq!(wait_for_closes(&h, 1).await, 1);
+    let close = h
+        .extension
+        .frames()
+        .into_iter()
+        .find(|frame| frame["op"] == "tab.close")
+        .unwrap();
+    assert_eq!(close["tab"], json!(owned[0]));
+    assert!(
+        h.bridge_endpoint().owners().owner(owned[0]).is_none(),
+        "closed tabs are forgotten"
+    );
+}
+
+impl Harness {
+    fn bridge_endpoint(&self) -> super::endpoint::Endpoint {
+        let url = self.bridge.url_for("instance-1");
+        super::bridge::endpoint_for_url(&url).expect("a live endpoint")
+    }
+}
+
+#[tokio::test]
+async fn browser_tab_without_a_bridge_refuses_route_unavailable() {
+    let f = crate::browser::v2_tests::fixture().await;
+    let bound = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({"pid": 1, "window_id": 7, "session": "f1-devtools"}))
+        .await;
+    let bound = structured(&bound);
+    assert_eq!(bound["status"], "ok", "{bound}");
+    let target = bound["target_id"].as_str().unwrap();
+    let tab = bound["tabs"][0]["tab_id"].as_str().unwrap();
+    for args in [
+        json!({"action": "list", "target_id": target}),
+        json!({"action": "open", "target_id": target, "url": "https://fixture.test/"}),
+        json!({"action": "close", "target_id": target, "tab_id": tab}),
+        json!({"action": "screenshot", "target_id": target, "tab_id": tab}),
+    ] {
+        let mut args = args;
+        args["session"] = json!("f1-devtools");
+        let refused = structured(
+            &BrowserTabTool::new(f.engine.clone())
+                .invoke(args.clone())
+                .await,
+        );
+        assert_eq!(refused["status"], "refused", "{args}: {refused}");
+        assert_eq!(
+            refused["refusal"]["code"], "browser_route_unavailable",
+            "{refused}"
+        );
+        assert_eq!(
+            refused["refusal"]["detail"]["reason"], "extension_bridge_required",
+            "{refused}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_refuses_urls_outside_http_https_and_about_blank_before_the_extension() {
+    let h = connected_harness(no_overrides());
+    prepare_as(&h, "f1-url").await;
+    let (target, _) = bind_as(&h, "f1-url").await;
+    for url in ["file:///etc/passwd", "chrome://settings", "javascript:1"] {
+        let refused = tab_as(
+            &h,
+            "f1-url",
+            json!({"action": "open", "target_id": target, "url": url}),
+        )
+        .await;
+        assert_eq!(
+            refused["refusal"]["detail"]["reason"], "url_denied",
+            "{refused}"
+        );
+    }
+    assert_eq!(h.extension.count_op("tab.open"), 0);
 }
