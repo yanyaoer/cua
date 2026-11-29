@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use super::frame::{parse_envelope, FrameType, MAX_TO_CHROME};
-use super::tabs::TabOwners;
+use super::tabs::{Owner, TabOwners};
 use crate::browser::cdp_ws::CdpConnection;
 use crate::browser::wire::{Wire, WireReceiver, WireSender};
 
@@ -129,20 +129,7 @@ impl Endpoint {
         if !tabs.is_empty() {
             return Ok(None);
         }
-        let opened = self
-            .state
-            .request(
-                "tab.open",
-                None,
-                Some(json!({"url": "about:blank", "active": true})),
-            )
-            .await
-            .map_err(|failure| failure.to_string())?;
-        let tab = opened
-            .get("tab")
-            .and_then(Value::as_u64)
-            .or_else(|| opened.as_u64())
-            .ok_or_else(|| "tab.open returned no tab id".to_owned())?;
+        let tab = self.spawn_open(None, "about:blank", true).await?;
         Ok(Some(tab))
     }
 
@@ -154,23 +141,22 @@ impl Endpoint {
     /// Opens a tab for `session` (`tab.open`) and records it as that
     /// session's before any `Target.getTargets` can list it.
     pub async fn open_tab(&self, session: &str, url: &str, active: bool) -> Result<u64, String> {
-        let _listing = self.state.owners.enumeration.write().await;
-        let opened = self
-            .state
-            .request(
-                "tab.open",
-                None,
-                Some(json!({"url": url, "active": active})),
-            )
-            .await
-            .map_err(|failure| failure.to_string())?;
-        let tab = opened
-            .get("tab")
-            .and_then(Value::as_u64)
-            .or_else(|| opened.as_u64())
-            .ok_or_else(|| "tab.open returned no tab id".to_owned())?;
-        self.state.owners.record(tab, session);
-        Ok(tab)
+        self.spawn_open(Some(session.to_owned()), url, active).await
+    }
+
+    /// Runs one `tab.open` on its own task, so a caller that is cancelled
+    /// mid-open cannot leave the open unresolved in [`TabOwners`].
+    async fn spawn_open(
+        &self,
+        session: Option<String>,
+        url: &str,
+        active: bool,
+    ) -> Result<u64, String> {
+        let open = tokio::spawn(self.state.clone().open(session, url.to_owned(), active));
+        match open.await {
+            Ok(result) => result.map_err(|failure| failure.to_string()),
+            Err(error) => Err(format!("tab.open task failed: {error}")),
+        }
     }
 
     /// Closes a tab (`tab.close`). A tab that is already gone counts as
@@ -242,6 +228,7 @@ pub fn connect(host: Wire, options: EndpointOptions) -> Endpoint {
         emit: StdMutex::new(Some(emit_tx)),
         internal_pending: StdMutex::new(HashMap::new()),
         forwarded_pending: StdMutex::new(HashMap::new()),
+        late_opens: StdMutex::new(HashMap::new()),
         next_req_id: AtomicU64::new(1),
         cdp: StdMutex::new(Weak::new()),
         closed: AtomicBool::new(false),
@@ -442,6 +429,10 @@ struct State {
     internal_pending: StdMutex<HashMap<u64, oneshot::Sender<Result<Value, Failure>>>>,
     /// Forwarded `cdp` calls: extension request id → CDP call id.
     forwarded_pending: StdMutex<HashMap<u64, u64>>,
+    /// `tab.open` calls that timed out: extension request id → the open's
+    /// [`TabOwners`] ticket. A late success retires and closes the tab, which
+    /// its caller never got (verifier r3).
+    late_opens: StdMutex<HashMap<u64, u64>>,
     next_req_id: AtomicU64,
     /// The translated connection, registered for dialog-session state.
     cdp: StdMutex<Weak<CdpConnection>>,
@@ -483,8 +474,24 @@ impl State {
         tab: Option<u64>,
         params: Option<Value>,
     ) -> Result<Value, Failure> {
+        self.request_tracked(op, tab, params, None).await.0
+    }
+
+    /// [`request`](Self::request) for a `tab.open` holding `late` (its
+    /// [`TabOwners`] ticket): on a timeout the id is kept in `late_opens` and
+    /// the open abandoned, and the second value is `true`.
+    async fn request_tracked(
+        &self,
+        op: &str,
+        tab: Option<u64>,
+        params: Option<Value>,
+        late: Option<u64>,
+    ) -> (Result<Value, Failure>, bool) {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Failure::route("extension bridge connection is closed"));
+            return (
+                Err(Failure::route("extension bridge connection is closed")),
+                false,
+            );
         }
         let id = self.next_req_id();
         let mut frame = json!({"v": 1, "t": "req", "id": id, "op": op});
@@ -496,28 +503,133 @@ impl State {
         }
         let text = frame.to_string();
         if text.len() > MAX_TO_CHROME {
-            return Err(Failure::extension(
-                "frame_too_large",
-                &format!("request of {} bytes exceeds {MAX_TO_CHROME}", text.len()),
-            ));
+            return (
+                Err(Failure::extension(
+                    "frame_too_large",
+                    &format!("request of {} bytes exceeds {MAX_TO_CHROME}", text.len()),
+                )),
+                false,
+            );
         }
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         self.internal_pending.lock().unwrap().insert(id, tx);
         if let Err(error) = self.ext.send_text(text).await {
             self.internal_pending.lock().unwrap().remove(&id);
-            return Err(Failure::route(format!("bridge send failed: {error}")));
+            return (
+                Err(Failure::route(format!("bridge send failed: {error}"))),
+                false,
+            );
         }
-        match tokio::time::timeout(INTERNAL_TIMEOUT, rx).await {
+        match tokio::time::timeout(INTERNAL_TIMEOUT, &mut rx).await {
             Err(_) => {
-                self.internal_pending.lock().unwrap().remove(&id);
-                Err(Failure::extension(
-                    "timeout",
-                    &format!("{op} got no answer within {INTERNAL_TIMEOUT:?}"),
-                ))
+                // Under the pending lock, so a `res` handled concurrently
+                // either took the sender (its value is in `rx`) or finds the
+                // id in `late_opens`.
+                let mut pending = self.internal_pending.lock().unwrap();
+                if pending.remove(&id).is_none() {
+                    drop(pending);
+                    return match rx.try_recv() {
+                        Ok(result) => (result, false),
+                        Err(_) => (
+                            Err(Failure::route("extension bridge connection is closed")),
+                            false,
+                        ),
+                    };
+                }
+                let abandoned = match late {
+                    Some(ticket) => {
+                        self.late_opens.lock().unwrap().insert(id, ticket);
+                        self.owners.abandon_open(ticket);
+                        true
+                    }
+                    None => false,
+                };
+                drop(pending);
+                (
+                    Err(Failure::extension(
+                        "timeout",
+                        &format!("{op} got no answer within {INTERNAL_TIMEOUT:?}"),
+                    )),
+                    abandoned,
+                )
             }
-            Ok(Err(_)) => Err(Failure::route("extension bridge connection is closed")),
-            Ok(Ok(result)) => result,
+            Ok(Err(_)) => (
+                Err(Failure::route("extension bridge connection is closed")),
+                false,
+            ),
+            Ok(Ok(result)) => (result, false),
         }
+    }
+
+    /// One `tab.open`, run to its end even when the caller stops waiting
+    /// (the endpoint spawns it): the tab goes to `session`, or stays shared
+    /// with none. Holds the enumeration lock for an owned open, so no bind
+    /// or list sees the new tab before its owner is recorded.
+    async fn open(
+        self: Arc<Self>,
+        session: Option<String>,
+        url: String,
+        active: bool,
+    ) -> Result<u64, Failure> {
+        let owners = self.owners.clone();
+        let _listing = match session {
+            Some(_) => Some(owners.enumeration.write().await),
+            None => None,
+        };
+        let ticket = owners.begin_open();
+        let (result, abandoned) = self
+            .request_tracked(
+                "tab.open",
+                None,
+                Some(json!({"url": url, "active": active})),
+                Some(ticket),
+            )
+            .await;
+        let tab = result.and_then(|opened| {
+            opened
+                .get("tab")
+                .and_then(Value::as_u64)
+                .or_else(|| opened.as_u64())
+                .ok_or_else(|| Failure::extension("bad_result", "tab.open returned no tab id"))
+        });
+        match &tab {
+            Ok(tab) => {
+                owners.finish_open(ticket, Some(*tab), session.map(Owner::Session));
+            }
+            // An abandoned open resolves when its late answer comes.
+            Err(_) if abandoned => {}
+            Err(_) => {
+                owners.finish_open(ticket, None, None);
+            }
+        }
+        tab
+    }
+
+    /// The late answer to an abandoned `tab.open`: the tab (and any popup
+    /// of it) is retired, so no session can see it, and closed.
+    fn finish_late_open(self: &Arc<Self>, ticket: u64, result: Result<Value, Failure>) {
+        let tab = result.ok().and_then(|opened| {
+            opened
+                .get("tab")
+                .and_then(Value::as_u64)
+                .or_else(|| opened.as_u64())
+        });
+        let retired = self.owners.finish_open(ticket, tab, Some(Owner::Retired));
+        if retired.is_empty() {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            for tab in retired {
+                if let Err(failure) = state.request("tab.close", Some(tab), None).await {
+                    if !failure.message.starts_with("tab_gone:") {
+                        eprintln!(
+                            "cua-driver ext-bridge: closing late-opened tab {tab} failed: {failure}"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     async fn tab_list(&self) -> Result<Vec<TabEntry>, Failure> {
@@ -532,11 +644,12 @@ impl State {
         self.closed.store(true, Ordering::SeqCst);
         self.internal_pending.lock().unwrap().clear();
         self.forwarded_pending.lock().unwrap().clear();
+        self.late_opens.lock().unwrap().clear();
         self.emit.lock().unwrap().take();
     }
 
     /// Reads one extension frame. Returns `false` when the connection ended.
-    fn handle_frame(&self, text: &str, out: &mpsc::UnboundedSender<String>) -> bool {
+    fn handle_frame(self: &Arc<Self>, text: &str, out: &mpsc::UnboundedSender<String>) -> bool {
         let envelope = match parse_envelope(text.as_bytes()) {
             Ok(envelope) => envelope,
             Err(_) => return true,
@@ -557,10 +670,15 @@ impl State {
         }
     }
 
-    fn handle_res(&self, id: u64, value: &Value, out: &mpsc::UnboundedSender<String>) {
+    fn handle_res(self: &Arc<Self>, id: u64, value: &Value, out: &mpsc::UnboundedSender<String>) {
         let result = parse_result(value);
         if let Some(tx) = self.internal_pending.lock().unwrap().remove(&id) {
             let _ = tx.send(result);
+            return;
+        }
+        let late = self.late_opens.lock().unwrap().remove(&id);
+        if let Some(ticket) = late {
+            self.finish_late_open(ticket, result);
             return;
         }
         let Some(cdp_id) = self.forwarded_pending.lock().unwrap().remove(&id) else {
@@ -575,7 +693,7 @@ impl State {
         let _ = out.send(reply.to_string());
     }
 
-    fn handle_evt(&self, value: &Value, out: &mpsc::UnboundedSender<String>) {
+    fn handle_evt(self: &Arc<Self>, value: &Value, out: &mpsc::UnboundedSender<String>) {
         let event = value.get("ev").and_then(Value::as_str).unwrap_or("");
         let tab = value.get("tab").and_then(Value::as_u64);
         match event {
@@ -639,6 +757,11 @@ impl State {
                 let failure = Failure::extension(code, "the host refused the frame");
                 if let Some(tx) = self.internal_pending.lock().unwrap().remove(&id) {
                     let _ = tx.send(Err(failure));
+                    return;
+                }
+                let late = self.late_opens.lock().unwrap().remove(&id);
+                if let Some(ticket) = late {
+                    self.finish_late_open(ticket, Err(failure));
                     return;
                 }
                 if let Some(cdp_id) = self.forwarded_pending.lock().unwrap().remove(&id) {
@@ -1560,6 +1683,88 @@ mod tests {
         let frame = ext.next().await;
         ext.ok(frame["id"].as_u64().unwrap(), json!({"result": 2}));
         assert_eq!(pending.await.unwrap().unwrap()["result"], 2);
+    }
+
+    fn closed_tabs(frames: &[Value]) -> Vec<u64> {
+        let mut tabs: Vec<u64> = frames
+            .iter()
+            .inspect(|frame| assert_eq!(frame["op"], "tab.close", "{frame}"))
+            .map(|frame| frame["tab"].as_u64().unwrap())
+            .collect();
+        tabs.sort_unstable();
+        tabs
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tab_open_answered_after_its_timeout_is_retired_and_closed() {
+        let (endpoint, mut ext) = FakeExtension::start(default_options());
+        let opener = endpoint.clone();
+        let opening =
+            tokio::spawn(async move { opener.open_tab("a", "https://fixture.test/", true).await });
+        let request = ext.next().await;
+        assert_eq!(request["op"], "tab.open");
+        // A popup of the tab, reported before any answer: nobody sees it.
+        ext.send(
+            json!({"v": 1, "t": "evt", "ev": "tab.opened", "tab": 41, "params": {"opener": 40}}),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let owners = endpoint.owners().clone();
+        assert!(!owners.visible_to(41, "a") && !owners.visible_to(41, "b"));
+
+        let error = opening.await.unwrap().unwrap_err();
+        assert!(error.contains("timeout"), "{error}");
+        assert!(
+            !owners.visible_to(41, "b"),
+            "held back while the answer may come"
+        );
+
+        // The extension did create the tab: its late answer must not leave
+        // it (or its popup) shared.
+        ext.ok(request["id"].as_u64().unwrap(), json!({"tab": 40}));
+        let mut closes = Vec::new();
+        for _ in 0..2 {
+            let close = ext.next().await;
+            ext.ok(close["id"].as_u64().unwrap(), json!({}));
+            closes.push(close);
+        }
+        assert_eq!(closed_tabs(&closes), vec![40, 41]);
+        for tab in [40, 41] {
+            assert_eq!(owners.owner(tab), Some(Owner::Retired), "tab {tab}");
+            assert!(!owners.visible_to(tab, "a") && !owners.visible_to(tab, "b"));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(endpoint.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_tab_open_still_records_its_owner() {
+        let (endpoint, mut ext) = FakeExtension::start(default_options());
+        let opener = endpoint.clone();
+        let opening =
+            tokio::spawn(async move { opener.open_tab("a", "https://fixture.test/", true).await });
+        let request = ext.next().await;
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        assert!(
+            endpoint.owners().enumeration.try_read().is_err(),
+            "the open still holds the enumeration lock"
+        );
+
+        ext.ok(request["id"].as_u64().unwrap(), json!({"tab": 50}));
+        let owner = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(owner) = endpoint.owners().owner(50) {
+                    break owner;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the open recorded its owner after the caller left");
+        assert_eq!(owner, Owner::Session("a".into()));
+        assert!(!endpoint.owners().visible_to(50, "b"));
+        // The enumeration lock was released with the open.
+        assert!(endpoint.owners().enumeration.try_read().is_ok());
     }
 
     #[tokio::test]
