@@ -1718,6 +1718,14 @@ async fn browser_tab_list_waits_for_a_pending_open_to_record_its_owner() {
     let pending = h.extension.tabs.lock().unwrap().next;
     assert_eq!(h.bridge_endpoint().owners().owner(pending), None);
 
+    // A popup event can precede the parent's tab.open response while the
+    // extension awaits debugger attachment to the parent (verifier r2 F1):
+    // the popup must still end up A's once the open is recorded.
+    let popup = h.extension.add_tab();
+    h.extension
+        .send_event_with("tab.opened", popup, json!({"params": {"opener": pending}}));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
     // A's tab is already in tab.list but not yet A's: B's list must not
     // return it as a shared tab while the open is in flight.
     let engine = h.engine.clone();
@@ -1749,6 +1757,9 @@ async fn browser_tab_list_waits_for_a_pending_open_to_record_its_owner() {
     assert_eq!(listed_b["status"], "ok", "{listed_b}");
     assert_eq!(tab_ids(&listed_b).len(), 1, "{listed_b}");
     assert_eq!(listed_b["tabs"][0]["owned"], false, "{listed_b}");
+    let owners = h.bridge_endpoint().owners().clone();
+    assert!(owners.owner(pending).is_some());
+    assert_eq!(owners.owner(popup), owners.owner(pending));
 }
 
 #[tokio::test]
