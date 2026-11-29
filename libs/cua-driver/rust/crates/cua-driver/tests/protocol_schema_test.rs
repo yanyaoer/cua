@@ -215,6 +215,22 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         browser_find["inputSchema"]["required"],
         serde_json::json!(["target_id", "tab_id", "query"]),
     );
+    let browser_tab = tools
+        .iter()
+        .find(|tool| tool["name"] == "browser_tab")
+        .expect("browser_tab not found in tools/list");
+    assert_eq!(
+        browser_tab["annotations"]["readOnlyHint"], false,
+        "browser_tab opens and closes tabs"
+    );
+    assert_eq!(
+        browser_tab["inputSchema"]["properties"]["action"]["enum"],
+        serde_json::json!(["open", "close", "list", "screenshot"]),
+    );
+    assert_eq!(
+        browser_tab["inputSchema"]["required"],
+        serde_json::json!(["action", "session", "target_id"]),
+    );
     for (name, required) in [
         ("browser_prepare", &[][..]),
         ("browser_navigate", &["target_id", "tab_id", "url"][..]),
