@@ -575,6 +575,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
     }
 
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
+        if let Some(bridge) = cua_driver_core::browser::ext_bridge::bridge::installed() {
+            return bridge.hook_trusted_input_background();
+        }
         Some("Chromium's trusted CDP Input route activates its standalone browser window on Linux")
     }
 
@@ -1738,8 +1741,12 @@ mod ext_bridge_hook_tests {
         "if let Some(bridge) = cua_driver_core::browser::ext_bridge::bridge::installed() {";
 
     /// Methods that must start with the bridge hook, and the hook's call.
-    const HOOKED: [(&str, &str); 5] = [
+    const HOOKED: [(&str, &str); 6] = [
         ("isolated_browser_executable", "hook_isolated_launch()"),
+        (
+            "standalone_trusted_input_background_limitation",
+            "hook_trusted_input_background()",
+        ),
         ("discover_owned_endpoint", "hook_discover_owned()"),
         (
             "discover_existing_profile_endpoint",
@@ -1754,14 +1761,10 @@ mod ext_bridge_hook_tests {
 
     /// Methods that need no hook, and why. Adding a name here is a review of
     /// that method against ADR D1, not a way to quiet the test.
-    const NO_HOOK: [(&str, &str); 13] = [
+    const NO_HOOK: [(&str, &str); 12] = [
         (
             "managed_extension_policy",
             "reads policy only; the launch it feeds is refused",
-        ),
-        (
-            "standalone_trusted_input_background_limitation",
-            "a constant",
         ),
         ("visualize_browser_action", "cursor overlay"),
         ("classify_browser", "process identity"),
