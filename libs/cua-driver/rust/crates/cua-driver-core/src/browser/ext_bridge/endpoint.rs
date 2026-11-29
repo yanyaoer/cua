@@ -186,8 +186,11 @@ impl Endpoint {
         Ok(())
     }
 
-    /// The extension's own tabs (`tab.list`).
+    /// The extension's own tabs (`tab.list`). Like `Target.getTargets`, waits
+    /// for a `tab.open` in flight to record its owner, so another session's
+    /// `browser_tab list` never sees that tab as a shared one.
     pub async fn list_tabs(&self) -> Result<Vec<TabInfo>, String> {
+        let _listing = self.state.owners.enumeration.read().await;
         let tabs = self
             .state
             .tab_list()

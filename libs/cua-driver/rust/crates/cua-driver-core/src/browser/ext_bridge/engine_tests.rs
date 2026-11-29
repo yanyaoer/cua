@@ -79,6 +79,10 @@ struct Model {
     /// Tabs the extension no longer lets the driver attach to
     /// (`tab.detached`): attaching answers the spec's `not_owned`.
     revoked: Vec<u64>,
+    /// `tab.open` creates the tab (it shows in `tab.list`) but sends no
+    /// response; the test answers it by hand, the way Chrome lists a new tab
+    /// before the extension's response reaches the driver.
+    hold_open: bool,
 }
 
 /// A scripted reaction for one forwarded CDP call, tried before the fixture.
@@ -104,6 +108,7 @@ impl Extension {
             tabs: vec![tab_entry(TAB, true)],
             next: TAB,
             revoked: Vec::new(),
+            hold_open: false,
         }));
         let seen = received.clone();
         let model = tabs.clone();
@@ -250,6 +255,9 @@ fn answer(
             model.next += 1;
             let tab = model.next;
             model.tabs.push(tab_entry(tab, false));
+            if model.hold_open {
+                return None;
+            }
             ok(json!({"tab": tab}))
         }
         "tab.close" => {
@@ -1672,6 +1680,75 @@ async fn session_b_cannot_list_bind_or_click_a_tab_session_a_opened() {
     // A drives its tab.
     let clicked = click_as(&h, "f1-list-a", &target_a, &tab_a).await;
     assert_eq!(clicked["status"], "ok", "{clicked}");
+}
+
+#[tokio::test]
+async fn browser_tab_list_waits_for_a_pending_open_to_record_its_owner() {
+    let h = connected_harness(no_overrides());
+    prepare_as(&h, "f1-pend-a").await;
+    prepare_as(&h, "f1-pend-b").await;
+    let (target_a, _) = bind_as(&h, "f1-pend-a").await;
+    let (target_b, _) = bind_as(&h, "f1-pend-b").await;
+    h.extension.tabs.lock().unwrap().hold_open = true;
+
+    let engine = h.engine.clone();
+    let opening = tokio::spawn(async move {
+        BrowserTabTool::new(engine)
+            .invoke(json!({
+                "session": "f1-pend-a", "action": "open", "target_id": target_a,
+                "url": "https://fixture.test/pending"
+            }))
+            .await
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(frame) = h
+                .extension
+                .frames()
+                .into_iter()
+                .find(|frame| frame["op"] == "tab.open")
+            {
+                break frame;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("tab.open reached the extension");
+    let pending = h.extension.tabs.lock().unwrap().next;
+    assert_eq!(h.bridge_endpoint().owners().owner(pending), None);
+
+    // A's tab is already in tab.list but not yet A's: B's list must not
+    // return it as a shared tab while the open is in flight.
+    let engine = h.engine.clone();
+    let target = target_b.clone();
+    let listing = tokio::spawn(async move {
+        BrowserTabTool::new(engine)
+            .invoke(json!({"session": "f1-pend-b", "action": "list", "target_id": target}))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !listing.is_finished(),
+        "B's list answered during A's pending open: {}",
+        structured(&listing.await.unwrap())
+    );
+
+    h.extension
+        .inject
+        .as_ref()
+        .unwrap()
+        .send(
+            json!({"v": 1, "t": "res", "id": request["id"], "ok": true, "result": {"tab": pending}})
+                .to_string(),
+        )
+        .unwrap();
+    let opened = structured(&opening.await.unwrap());
+    assert_eq!(opened["status"], "ok", "{opened}");
+    let listed_b = structured(&listing.await.unwrap());
+    assert_eq!(listed_b["status"], "ok", "{listed_b}");
+    assert_eq!(tab_ids(&listed_b).len(), 1, "{listed_b}");
+    assert_eq!(listed_b["tabs"][0]["owned"], false, "{listed_b}");
 }
 
 #[tokio::test]

@@ -46,8 +46,9 @@ pub enum Owner {
 pub struct TabOwners {
     map: StdMutex<HashMap<u64, Owner>>,
     /// Held for writing while `tab.open` is in flight and its owner is not
-    /// recorded yet, for reading while `Target.getTargets` lists tabs: a bind
-    /// in another session never sees a just-opened tab as shared.
+    /// recorded yet, for reading while `Target.getTargets` or `tab.list`
+    /// (`browser_tab list`) lists tabs: a bind or list in another session
+    /// never sees a just-opened tab as shared.
     pub(crate) enumeration: tokio::sync::RwLock<()>,
 }
 
