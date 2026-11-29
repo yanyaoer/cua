@@ -702,9 +702,15 @@ impl State {
                 else {
                     return;
                 };
-                // Every tab has exactly one session, and that session is the
-                // Page-enabled subscriber the dialog state hangs off.
-                self.register_dialog_session(tab);
+                // Every tab has exactly one session. Chrome sends a Page
+                // event only once the Page domain is on, so such an event
+                // proves this session is the subscriber the dialog state hangs
+                // off (it also adopts a tab a previous connection enabled).
+                // Another domain's event proves nothing: registering on it
+                // would make the engine skip its own Page.enable.
+                if method.starts_with("Page.") {
+                    self.register_dialog_session(tab);
+                }
                 let frame = json!({
                     "method": method,
                     "params": value.get("params").cloned().unwrap_or(Value::Null),
@@ -954,7 +960,11 @@ impl EndpointSender {
         if !entry.attached {
             self.state.request("tab.attach", Some(tab), None).await?;
         }
-        self.state.register_dialog_session(tab);
+        // Not registered as the dialog session here: the engine registers it
+        // and sends Page.enable (`subscribe_dialog_events`), and it skips both
+        // for a target that already has a dialog session. chrome.debugger
+        // reports no Page.javascriptDialogOpening before Page.enable, so a
+        // registration here left every dialog unseen (#550 R0 1b).
         Ok(json!({"sessionId": session_id(tab)}))
     }
 
