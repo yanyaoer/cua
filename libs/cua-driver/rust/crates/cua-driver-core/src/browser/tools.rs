@@ -3467,7 +3467,14 @@ impl Tool for BrowserDialogTool {
             Ok(validated) => validated,
             Err(refusal) => return refusal.to_tool_result(),
         };
-        if cfg!(target_os = "linux") && action != "inspect" && delivery_mode == "background" {
+        // linux-sbx: through the extension bridge the answer is chrome.debugger's
+        // Page.handleJavaScriptDialog, which needs no foreground (#550 F2).
+        if cfg!(target_os = "linux")
+            && action != "inspect"
+            && delivery_mode == "background"
+            && crate::browser::ext_bridge::bridge::endpoint_for_url(&validated.record.ws_url)
+                .is_none()
+        {
             return BrowserRefusal::new(
                 BrowserRefusalCode::BrowserInputTrustUnavailable,
                 "Chromium's native JavaScript modal cannot be resolved on Linux without changing foreground posture; retry with delivery_mode=\"foreground\"",
