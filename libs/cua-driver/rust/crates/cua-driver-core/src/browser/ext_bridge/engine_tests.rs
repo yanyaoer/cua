@@ -58,6 +58,9 @@ const CDP_WINDOW: i64 = 11;
 struct Received {
     frames: Vec<Value>,
     cdp: Vec<(String, Value)>,
+    /// Tabs that got `Page.enable`: like `chrome.debugger`, the fake reports
+    /// a Page event of a tab only after that.
+    page_enabled: Vec<u64>,
 }
 
 /// One tab in the fake extension's model.
@@ -297,10 +300,13 @@ fn answer(
                 .to_owned();
             let params = request["params"]["params"].clone();
             let tab = request["tab"].as_u64().unwrap_or(0);
-            seen.lock()
-                .unwrap()
-                .cdp
-                .push((method.clone(), params.clone()));
+            {
+                let mut seen = seen.lock().unwrap();
+                seen.cdp.push((method.clone(), params.clone()));
+                if method == "Page.enable" && !seen.page_enabled.contains(&tab) {
+                    seen.page_enabled.push(tab);
+                }
+            }
             // The fixture branches on its own session names; a bridge tab
             // session plays the role of one of its tab sessions.
             let call = MockCall {
@@ -313,6 +319,13 @@ fn answer(
                 None => handler(&call),
             };
             for event in &reply.events {
+                // Chrome sends no Page event to a debugger client that has not
+                // enabled the domain (#550 R0 1b: the dialog never arrived).
+                if event.method.starts_with("Page.")
+                    && !seen.lock().unwrap().page_enabled.contains(&tab)
+                {
+                    continue;
+                }
                 let frame = json!({
                     "v": 1,
                     "t": "evt",
@@ -393,6 +406,15 @@ impl BridgePlatform {
 
 #[async_trait]
 impl BrowserPlatform for BridgePlatform {
+    /// Like the Linux adapter: the upstream limitation, unless the bridge
+    /// hook answers first.
+    fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
+        if let Some(bridge) = self.hook() {
+            return bridge.hook_trusted_input_background();
+        }
+        Some("fixture trusted input raises the standalone window")
+    }
+
     fn isolated_browser_executable(&self) -> Result<String, BrowserRefusal> {
         if let Some(bridge) = self.hook() {
             return Err(bridge.hook_isolated_launch());
@@ -734,6 +756,10 @@ fn ref_of(snapshot: &Value, label: &str) -> String {
 }
 
 async fn click(h: &Harness, target: &str, tab: &str) -> Value {
+    click_in(h, target, tab, "foreground").await
+}
+
+async fn click_in(h: &Harness, target: &str, tab: &str, delivery_mode: &str) -> Value {
     let result = BrowserClickTool::new(h.engine.clone())
         .invoke(json!({
             "target_id": target,
@@ -741,7 +767,7 @@ async fn click(h: &Harness, target: &str, tab: &str) -> Value {
             "session": SESSION,
             "x": 10,
             "y": 20,
-            "delivery_mode": "foreground",
+            "delivery_mode": delivery_mode,
         }))
         .await;
     structured(&result)
@@ -1056,6 +1082,86 @@ async fn a_click_returns_while_its_mouse_call_is_suspended_and_a_dialog_opens() 
         .collect();
     assert_eq!(handled.len(), 1, "{handled:?}");
     assert_eq!(handled[0].1["accept"], true);
+}
+
+// ── #550 F2: dialogs and background posture through the bridge ─────────────
+
+#[tokio::test]
+async fn the_tab_session_enables_page_before_the_first_input() {
+    let h = connected_harness(no_overrides());
+    let prepared = prepare(&h).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let (target, tab, _) = bind(&h).await;
+    let clicked = click(&h, &target, &tab).await;
+    assert_eq!(clicked["status"], "ok", "{clicked}");
+    let methods = h.extension.cdp_methods();
+    let enable = methods.iter().position(|method| method == "Page.enable");
+    let press = methods
+        .iter()
+        .position(|method| method == "Input.dispatchMouseEvent");
+    assert!(
+        matches!((enable, press), (Some(enable), Some(press)) if enable < press),
+        "chrome.debugger reports no dialog without Page.enable, so it must come first: {methods:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_dialog_opened_by_a_background_click_is_answered_in_background() {
+    let h = connected_harness(dialog_overrides());
+    let prepared = prepare(&h).await;
+    assert_eq!(prepared["status"], "ok", "{prepared}");
+    let (target, tab, _) = bind(&h).await;
+
+    let started = std::time::Instant::now();
+    let clicked = click_in(&h, &target, &tab, "background").await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the click must not wait out the CDP deadline: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(clicked["status"], "ok", "{clicked}");
+    assert_eq!(clicked["route"], "trusted", "{clicked}");
+    assert_eq!(clicked["delivery_mode"], "background", "{clicked}");
+    assert_eq!(clicked["dialog"]["present"], true, "{clicked}");
+    let dialog_id = clicked["dialog"]["dialog_id"].as_str().unwrap().to_owned();
+
+    let dialog = BrowserDialogTool::new(h.engine.clone());
+    let inspected = structured(
+        &dialog
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "action": "inspect", "session": SESSION,
+            }))
+            .await,
+    );
+    assert_eq!(inspected["present"], true, "{inspected}");
+    assert_eq!(inspected["dialog_id"], dialog_id.as_str(), "{inspected}");
+
+    // No delivery_mode: the default is background.
+    let dismissed = structured(
+        &dialog
+            .invoke(json!({
+                "target_id": target, "tab_id": tab, "action": "dismiss",
+                "dialog_id": dialog_id, "session": SESSION,
+            }))
+            .await,
+    );
+    assert_eq!(dismissed["status"], "ok", "{dismissed}");
+    let handled: Vec<Value> = h
+        .extension
+        .received
+        .lock()
+        .unwrap()
+        .cdp
+        .iter()
+        .filter(|(method, _)| method == "Page.handleJavaScriptDialog")
+        .map(|(_, params)| params.clone())
+        .collect();
+    assert_eq!(handled.len(), 1, "{handled:?}");
+    assert_eq!(handled[0]["accept"], false);
+    assert!(
+        h.extension.count_op("tab.activate") == 0,
+        "background posture activates no tab"
+    );
 }
 
 // ── Acceptances 4 and 5: a closed or detached tab ──────────────────────────
