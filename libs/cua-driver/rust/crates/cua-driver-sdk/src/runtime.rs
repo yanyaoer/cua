@@ -773,6 +773,7 @@ mod tests {
             "browser_download",
             "browser_pointer",
             "browser_find",
+            "browser_tab",
             "start_session",
             "get_session",
             "list_sessions",
