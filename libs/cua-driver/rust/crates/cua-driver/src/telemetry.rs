@@ -599,6 +599,7 @@ impl AgentSessionState {
                 | "browser_download"
                 | "browser_pointer"
                 | "browser_find"
+                | "browser_tab"
         );
         let refused = outcome.refusal_code.is_refusal();
         let completed_computer_action = computer_action && !refused;

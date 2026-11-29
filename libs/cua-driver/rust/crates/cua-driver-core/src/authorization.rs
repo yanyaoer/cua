@@ -241,6 +241,7 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "debug_window_info",
     "get_browser_state",
     "browser_find",
+    "browser_tab[action=list|screenshot]",
     "browser_dialog[action=inspect]",
     "page[action=get_text|query_dom]",
     "zoom",
@@ -359,6 +360,7 @@ const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
     "browser_select",
     "browser_pointer",
     "browser_find[scroll=true]",
+    "browser_tab[action=open|close]",
 ];
 const BROWSER_BOUND_INPUT_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
@@ -796,6 +798,11 @@ pub fn enforcement_adapters_for_call(
         ))
         || (tool == "browser_dialog"
             && args.get("action").and_then(Value::as_str) == Some("inspect"))
+        || (tool == "browser_tab"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("list" | "screenshot")
+            ))
     {
         add("private_observation");
     }
@@ -859,6 +866,13 @@ pub fn enforcement_adapters_for_call(
     // browser_find scrolls the page unless scroll=false, which is a pure read.
     if BROWSER_BOUND_INPUT_OPERATIONS.contains(&tool)
         || (tool == "browser_find" && args.get("scroll").and_then(Value::as_bool) != Some(false))
+        // browser_tab opens and closes tabs; any action but the two reads
+        // (including a malformed one) takes the input adapter.
+        || (tool == "browser_tab"
+            && !matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("list" | "screenshot")
+            ))
     {
         add("browser_bound_input");
     }
@@ -972,6 +986,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "start_recording"
         | "get_browser_state"
         | "browser_find"
+        | "browser_tab"
         | "browser_prepare"
         | "browser_navigate"
         | "browser_motion_policy"

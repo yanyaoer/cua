@@ -58,6 +58,9 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
     registry.register(Box::new(BrowserDownloadTool::new(engine.clone())));
     registry.register(Box::new(BrowserPointerTool::new(engine.clone())));
     registry.register(Box::new(BrowserFindTool::new(engine.clone())));
+    registry.register(Box::new(super::ext_bridge::tab_tool::BrowserTabTool::new(
+        engine.clone(),
+    )));
 }
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
@@ -402,7 +405,10 @@ fn semantic_ref_value(listed: &super::engine::SemanticListedRef) -> Value {
     })
 }
 
-fn with_tab_screenshot(mut result: ToolResult, screenshot: BrowserTabScreenshot) -> ToolResult {
+pub(crate) fn with_tab_screenshot(
+    mut result: ToolResult,
+    screenshot: BrowserTabScreenshot,
+) -> ToolResult {
     if let Some(structured) = result.structured_content.as_mut() {
         structured["screenshot"] = json!({
             "source": "cdp_tab",
@@ -4272,7 +4278,8 @@ mod tests {
                 "browser_set_input_files",
                 "browser_download",
                 "browser_pointer",
-                "browser_find"
+                "browser_find",
+                "browser_tab"
             ]
         );
     }

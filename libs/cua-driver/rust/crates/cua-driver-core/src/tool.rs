@@ -1115,6 +1115,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "browser_download" => &["browser.download"],
         "browser_pointer" => &["browser.input.pointer"],
         "browser_find" => &["browser.find"],
+        "browser_tab" => &["browser.tab"],
 
         // ── driver self-service ──────────────────────────────────────
         "check_for_update" => &["driver.update_check"],

@@ -1773,9 +1773,15 @@ impl BrowserEngine {
         let selected_cdp_target_id =
             selected_tab_target_id(&native.title, &candidates, candidate.cdp_window_id);
         let mut tabs = IndexMap::new();
-        for c in candidates.iter().filter(|c| match candidate.cdp_window_id {
-            Some(window_id) => c.cdp_window_id == Some(window_id),
-            None => c.cdp_target_id == candidate.cdp_target_id,
+        for c in candidates.iter().filter(|c| {
+            (match candidate.cdp_window_id {
+                Some(window_id) => c.cdp_window_id == Some(window_id),
+                None => c.cdp_target_id == candidate.cdp_target_id,
+            }) && crate::browser::ext_bridge::tabs::visible_to(
+                &endpoint.ws_url,
+                session,
+                &c.cdp_target_id,
+            )
         }) {
             let tab_id = self.store.mint_tab_id();
             tabs.insert(
@@ -1870,6 +1876,12 @@ impl BrowserEngine {
                 format!("tab {tab_id} is not known for target {target_id}"),
             )
         })?;
+        crate::browser::ext_bridge::tabs::guard(
+            &record.ws_url,
+            session,
+            &tab.cdp_target_id,
+            tab_id,
+        )?;
 
         if record.generation != tab.generation {
             return Err(refuse(
@@ -2414,6 +2426,12 @@ impl BrowserEngine {
                 format!("tab {tab_id} is not known for target {target_id}"),
             )
         })?;
+        crate::browser::ext_bridge::tabs::guard(
+            &record.ws_url,
+            session,
+            &tab.cdp_target_id,
+            tab_id,
+        )?;
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
         let metrics = conn
@@ -2532,6 +2550,12 @@ impl BrowserEngine {
                 format!("tab {tab_id} is not known for target {target_id}"),
             )
         })?;
+        crate::browser::ext_bridge::tabs::guard(
+            &record.ws_url,
+            session,
+            &tab.cdp_target_id,
+            tab_id,
+        )?;
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
 
@@ -3008,6 +3032,12 @@ impl BrowserEngine {
                     format!("tab {tab_id} is not known for target {target_id}"),
                 )
             })?;
+            crate::browser::ext_bridge::tabs::guard(
+                &record.ws_url,
+                session,
+                &tab.cdp_target_id,
+                tab_id,
+            )?;
             if let Some(identity) = &snapshot.semantic_root_identity {
                 let conn = self.connection_for_record(session, &record).await?;
                 let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
@@ -3136,6 +3166,12 @@ impl BrowserEngine {
                 format!("tab {tab_id} is not known for target {target_id}"),
             )
         })?;
+        crate::browser::ext_bridge::tabs::guard(
+            &record.ws_url,
+            session,
+            &tab.cdp_target_id,
+            tab_id,
+        )?;
         let conn = self.connection_for_record(session, &record).await?;
         let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
         let (document, document_complete) = self.semantic_document(&conn, &cdp_session).await?;
