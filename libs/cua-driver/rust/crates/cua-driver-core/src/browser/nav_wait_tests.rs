@@ -242,6 +242,30 @@ async fn the_old_document_finishing_does_not_end_the_wait() {
 }
 
 #[tokio::test]
+async fn navigating_to_the_current_url_waits_for_the_new_document() {
+    // Same URL before and after (a reload by navigate): only
+    // `performance.timeOrigin` tells the old, complete document apart.
+    let f = fixture_with(|st| {
+        st.nav.stale_probes = 2;
+        st.nav.states = VecDeque::from(["loading", "interactive"]);
+    })
+    .await;
+    let (result, _, _) = navigate_with(
+        &f,
+        json!({ "url": "https://fixture.test/", "timeout_ms": 1000 }),
+    )
+    .await;
+    assert_eq!(result["loaded"], true, "{result}");
+    assert_eq!(result["ready_state"], "interactive", "{result}");
+    assert_eq!(result["url"], "https://fixture.test/", "{result}");
+    assert_eq!(
+        probes_after_navigate(&f),
+        4,
+        "two stale, loading, interactive"
+    );
+}
+
+#[tokio::test]
 async fn a_same_document_navigation_returns_without_a_new_document() {
     let f = fixture_with(|st| st.nav.same_document = true).await;
     let (result, _, elapsed) = navigate_with(&f, json!({})).await;
