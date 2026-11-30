@@ -886,6 +886,8 @@ fn find_structured(
             "node_budget": SEMANTIC_SCAN_BUDGET,
         },
         "match": if matches.is_empty() { "none" } else if outcome.exact { "exact" } else { "partial" },
+        // #550 F2c: "none" on a page still loading is not "not there".
+        "ready_state": outcome.snapshot.ready_state,
         "total_matches": outcome.total_matches,
         "matches": matches,
         "scroll": {
