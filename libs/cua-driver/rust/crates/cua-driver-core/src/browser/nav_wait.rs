@@ -256,48 +256,53 @@ pub(crate) async fn wait(
     // A fragment or history navigation keeps the document.
     let mut committed = loader_id.is_none();
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let limit = remaining.clamp(Duration::from_millis(50), PROBE_TIMEOUT);
         if let (false, None, Some(loader_id)) = (committed, before, loader_id) {
             // Checked before the probe: once the frame has committed, the
             // probe that follows can only reach the new document.
+            let Some(limit) = call_budget(deadline) else {
+                break;
+            };
             committed = main_frame_loader_is(conn, session, loader_id, limit)
                 .await
                 .unwrap_or(false);
         }
-        let probed = if committed || before.is_some() {
+        if committed || before.is_some() {
             // The frame-tree check above spent part of the budget; the probe
-            // gets what is left, not the limit it started with (#550 F2c
-            // verifier F3).
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            probe_within(
-                conn,
-                session,
-                left.clamp(Duration::from_millis(50), PROBE_TIMEOUT),
-            )
-            .await
-        } else {
-            None
-        };
-        if let Some(now) = probed {
-            let new_document = committed || before.is_some_and(|before| now.replaces(before));
-            if new_document {
-                let done = options.until.satisfied_by(&now.ready_state);
-                last = Some(now);
-                if done {
-                    return NavOutcome { loaded: true, last };
+            // gets what is left, never more (#550 F2c verifier F3).
+            let Some(limit) = call_budget(deadline) else {
+                break;
+            };
+            if let Some(now) = probe_within(conn, session, limit).await {
+                let new_document = committed || before.is_some_and(|before| now.replaces(before));
+                if new_document {
+                    let done = options.until.satisfied_by(&now.ready_state);
+                    last = Some(now);
+                    if done {
+                        return NavOutcome { loaded: true, last };
+                    }
                 }
             }
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return NavOutcome {
-                loaded: false,
-                last,
-            };
+            break;
         }
         tokio::time::sleep(remaining.min(POLL_INTERVAL)).await;
     }
+    NavOutcome {
+        loaded: false,
+        last,
+    }
+}
+
+/// The time one more CDP call of the wait may take: what is left before
+/// `deadline`, capped at `PROBE_TIMEOUT`. `None` once nothing is left, so no
+/// request goes out past the deadline and no call outlasts it (#550 F2c
+/// verifier F3, round 3: a 50 ms floor here let `timeout_ms` 0 or a probe
+/// after a slow frame tree wait up to 50 ms past the deadline).
+fn call_budget(deadline: tokio::time::Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    (!left.is_zero()).then(|| left.min(PROBE_TIMEOUT))
 }
 
 /// The successful `browser_navigate` answer, loaded or not.
@@ -537,6 +542,91 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    /// A memory wire whose peer answers `Page.getFrameTree` with `L_NEW`
+    /// after `frame_tree_delay` and never answers anything else. Returns the
+    /// connection and the methods the peer received.
+    fn slow_frame_tree_peer(
+        frame_tree_delay: Duration,
+    ) -> (CdpConnection, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::browser::wire::memory;
+
+        let (wire, mut peer) = memory::pair();
+        let conn = CdpConnection::from_wire(wire);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            while let Some(frame) = peer.sent.recv().await {
+                let v: Value = serde_json::from_str(&frame).unwrap();
+                let method = v["method"].as_str().unwrap_or_default().to_owned();
+                record.lock().unwrap().push(method.clone());
+                if method == "Page.getFrameTree" {
+                    let inject = peer.inject.clone();
+                    let id = v["id"].clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(frame_tree_delay).await;
+                        let reply = json!({
+                            "id": id,
+                            "result": { "frameTree": { "frame": { "loaderId": "L_NEW" } } }
+                        });
+                        let _ = inject.send(reply.to_string());
+                    });
+                }
+            }
+        });
+        (conn, seen)
+    }
+
+    /// The timeout is an absolute deadline: with nothing left no request goes
+    /// out, and a 1 ms budget is not stretched to a minimum per call (#550 F2c
+    /// verifier F3, round 3). Paused clock, so the bound is exact.
+    #[tokio::test(start_paused = true)]
+    async fn a_tiny_timeout_is_not_stretched() {
+        for timeout_ms in [0, 1] {
+            let (conn, seen) = slow_frame_tree_peer(Duration::from_secs(60));
+            let options = NavWaitOptions {
+                until: WaitUntil::DomContentLoaded,
+                timeout_ms,
+            };
+            for loader_id in [None, Some("L_NEW")] {
+                let started = tokio::time::Instant::now();
+                let outcome = wait(&conn, "S1", None, loader_id, options).await;
+                assert!(!outcome.loaded);
+                assert!(
+                    started.elapsed() <= Duration::from_millis(timeout_ms),
+                    "timeout_ms {timeout_ms}, loader {loader_id:?}: took {:?}",
+                    started.elapsed()
+                );
+                assert_eq!(conn.pending_len(), 0);
+            }
+            tokio::task::yield_now().await;
+            if timeout_ms == 0 {
+                let methods = seen.lock().unwrap().clone();
+                assert!(methods.is_empty(), "{methods:?}");
+            }
+        }
+    }
+
+    /// The frame tree answers just before the deadline and the probe that
+    /// follows never does: the probe gets only what is left, so the wait
+    /// ends at the deadline (#550 F2c verifier F3, round 3: with a 50 ms
+    /// floor it ran to about 199 ms of a 150 ms budget).
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_after_a_slow_frame_tree_stops_at_the_deadline() {
+        let (conn, seen) = slow_frame_tree_peer(Duration::from_millis(149));
+        let options = NavWaitOptions {
+            until: WaitUntil::DomContentLoaded,
+            timeout_ms: 150,
+        };
+        let started = tokio::time::Instant::now();
+        let outcome = wait(&conn, "S1", None, Some("L_NEW"), options).await;
+        let took = started.elapsed();
+        assert!(!outcome.loaded);
+        assert!(took <= Duration::from_millis(150), "took {took:?}");
+        assert_eq!(conn.pending_len(), 0);
+        let methods = seen.lock().unwrap().clone();
+        assert_eq!(methods, ["Page.getFrameTree", "Runtime.evaluate"]);
     }
 
     #[test]
