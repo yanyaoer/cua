@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+//! linux-sbx: `browser_navigate` waits for the page, and snapshots say how far
+//! the page has loaded (#550 F2c, #873 items 2 and 3).
+//!
+//! Upstream returns as soon as `Page.navigate` answers, so the next snapshot
+//! often reads a page that has not built its content yet, and an agent cannot
+//! tell "not there" from "not loaded yet". Here the navigation polls
+//! `document.readyState` and `location.href` with `Runtime.evaluate` (in the
+//! extension's method allowlist) until the requested point, bounded by a
+//! timeout. A timeout never stops the load (`Page.stopLoading` is not sent):
+//! the result says `loaded: false` with the last ready state and the page goes
+//! on loading. A `Page.navigate` `errorText` is reported on its own as
+//! `navigation_not_committed`, so it is not retried as if the page were slow.
+//!
+//! The probe tells the new document from the one being replaced by
+//! `performance.timeOrigin` (a fresh value for every document) or a changed
+//! `location.href`; the old document can still answer while the navigation is
+//! being committed, and its `complete` must not end the wait.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::cdp_ws::CdpConnection;
+use crate::protocol::ToolResult;
+
+/// Marker the probe expression carries, so a test CDP endpoint can answer it.
+pub(crate) const NAV_PROBE_MARKER: &str = "__cuaNavProbe";
+const PROBE_EXPRESSION: &str = "(function __cuaNavProbe(){return {ready_state: document.readyState, url: location.href, time_origin: performance.timeOrigin};})()";
+pub(crate) const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 60_000;
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// One probe may wait this long: a renderer busy parsing a large page, or
+/// blocked by a JavaScript dialog, answers late or not at all.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1_000);
+/// The snapshot's `ready_state` read is best effort and must not slow a
+/// snapshot down noticeably.
+const SNAPSHOT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+pub(crate) const NOT_LOADED_NEXT: &str = "The page may still be loading and it was not stopped. Read it with get_browser_state (snapshot_format \"semantic_v2\") before acting; do not navigate to the same URL again.";
+pub(crate) const NOT_COMMITTED_NEXT: &str = "The address or the network failed, so no page was loaded. Check the URL or the connection instead of retrying the same navigation.";
+
+/// How far `browser_navigate` waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitUntil {
+    /// The new document exists (any ready state).
+    Commit,
+    /// `readyState` is `interactive` or `complete` (the default).
+    DomContentLoaded,
+    /// `readyState` is `complete`.
+    Load,
+}
+
+impl WaitUntil {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::DomContentLoaded => "domcontentloaded",
+            Self::Load => "load",
+        }
+    }
+
+    fn satisfied_by(self, ready_state: &str) -> bool {
+        match self {
+            Self::Commit => true,
+            Self::DomContentLoaded => matches!(ready_state, "interactive" | "complete"),
+            Self::Load => ready_state == "complete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NavWaitOptions {
+    pub(crate) until: WaitUntil,
+    pub(crate) timeout_ms: u64,
+}
+
+/// `wait_until` and `timeout_ms` from the tool arguments.
+pub(crate) fn parse_options(args: &Value) -> Result<NavWaitOptions, String> {
+    let until = match args.get("wait_until") {
+        None | Some(Value::Null) => WaitUntil::DomContentLoaded,
+        Some(Value::String(value)) => match value.as_str() {
+            "commit" => WaitUntil::Commit,
+            "domcontentloaded" => WaitUntil::DomContentLoaded,
+            "load" => WaitUntil::Load,
+            other => {
+                return Err(format!(
+                    "wait_until must be \"commit\", \"domcontentloaded\" or \"load\", got {other:?}"
+                ))
+            }
+        },
+        Some(_) => return Err("Field wait_until has wrong type: expected string".into()),
+    };
+    let timeout_ms = match args.get("timeout_ms") {
+        None | Some(Value::Null) => DEFAULT_TIMEOUT_MS,
+        Some(value) => match value.as_u64() {
+            Some(ms) if ms <= MAX_TIMEOUT_MS => ms,
+            _ => {
+                return Err(format!(
+                    "timeout_ms must be an integer from 0 to {MAX_TIMEOUT_MS}"
+                ))
+            }
+        },
+    };
+    Ok(NavWaitOptions { until, timeout_ms })
+}
+
+/// The schema entries `browser_navigate` adds for the wait.
+pub(crate) fn schema_properties() -> [(&'static str, Value); 2] {
+    [
+        (
+            "wait_until",
+            json!({
+                "type": "string",
+                "enum": ["commit", "domcontentloaded", "load"],
+                "default": "domcontentloaded",
+                "description": "How far to wait before returning: commit (the new document exists), domcontentloaded (default; readyState interactive or complete) or load (readyState complete). A wait that runs out returns loaded:false with the last ready_state; the page is not stopped."
+            }),
+        ),
+        (
+            "timeout_ms",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_TIMEOUT_MS,
+                "default": DEFAULT_TIMEOUT_MS,
+                "description": "Longest wait in milliseconds (default 15000)."
+            }),
+        ),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DocProbe {
+    pub(crate) ready_state: String,
+    pub(crate) url: String,
+    time_origin: Option<f64>,
+}
+
+impl DocProbe {
+    /// Whether `self` is a document other than `before`.
+    fn replaces(&self, before: &DocProbe) -> bool {
+        match (self.time_origin, before.time_origin) {
+            (Some(now), Some(then)) if now != then => true,
+            _ => self.url != before.url,
+        }
+    }
+}
+
+async fn probe_within(conn: &CdpConnection, session: &str, limit: Duration) -> Option<DocProbe> {
+    let reply = tokio::time::timeout(
+        limit,
+        conn.call_with_timeout(
+            Some(session),
+            "Runtime.evaluate",
+            json!({ "expression": PROBE_EXPRESSION, "returnByValue": true }),
+            limit,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if reply.get("exceptionDetails").is_some() {
+        return None;
+    }
+    let value = reply.pointer("/result/value")?;
+    Some(DocProbe {
+        ready_state: value.get("ready_state")?.as_str()?.to_owned(),
+        url: value
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        time_origin: value.get("time_origin").and_then(Value::as_f64),
+    })
+}
+
+/// The document as it is now; `None` when the renderer did not answer.
+pub(crate) async fn probe(conn: &CdpConnection, session: &str) -> Option<DocProbe> {
+    probe_within(conn, session, PROBE_TIMEOUT).await
+}
+
+/// `document.readyState` for a snapshot's `ready_state` field.
+pub(crate) async fn ready_state(conn: &CdpConnection, session: &str) -> Option<String> {
+    probe_within(conn, session, SNAPSHOT_PROBE_TIMEOUT)
+        .await
+        .map(|probe| probe.ready_state)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NavOutcome {
+    pub(crate) loaded: bool,
+    /// The last probe of the new document, if one answered.
+    pub(crate) last: Option<DocProbe>,
+}
+
+/// Polls the tab until the navigation reaches `options.until` or the timeout
+/// runs out. `before` is the document probed before `Page.navigate`;
+/// `same_document` is a fragment or history navigation (`Page.navigate`
+/// returned no `loaderId`), which keeps the document.
+pub(crate) async fn wait(
+    conn: &CdpConnection,
+    session: &str,
+    before: Option<&DocProbe>,
+    same_document: bool,
+    options: NavWaitOptions,
+) -> NavOutcome {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(options.timeout_ms);
+    let mut last = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let limit = remaining.clamp(Duration::from_millis(50), PROBE_TIMEOUT);
+        if let Some(now) = probe_within(conn, session, limit).await {
+            let new_document = same_document || before.is_none_or(|before| now.replaces(before));
+            if new_document {
+                let done = options.until.satisfied_by(&now.ready_state);
+                last = Some(now);
+                if done {
+                    return NavOutcome { loaded: true, last };
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return NavOutcome {
+                loaded: false,
+                last,
+            };
+        }
+        tokio::time::sleep(remaining.min(POLL_INTERVAL)).await;
+    }
+}
+
+/// The successful `browser_navigate` answer, loaded or not.
+pub(crate) fn navigated_result(
+    target_id: &str,
+    tab_id: &str,
+    requested_url: &str,
+    options: NavWaitOptions,
+    outcome: &NavOutcome,
+) -> ToolResult {
+    let ready_state = outcome
+        .last
+        .as_ref()
+        .map(|probe| probe.ready_state.as_str());
+    let url = outcome
+        .last
+        .as_ref()
+        .map(|probe| probe.url.as_str())
+        .filter(|url| !url.is_empty())
+        .unwrap_or(requested_url);
+    let mut structured = json!({
+        "status": "ok",
+        "target_id": target_id,
+        "tab_id": tab_id,
+        "url": url,
+        "requested_url": requested_url,
+        "refs_invalidated": true,
+        "wait_until": options.until.as_str(),
+        "loaded": outcome.loaded,
+        "ready_state": ready_state,
+    });
+    let text = if outcome.loaded {
+        format!(
+            "navigated {tab_id} to {url} (ready_state {})",
+            ready_state.unwrap_or("unknown")
+        )
+    } else {
+        structured["timeout_ms"] = json!(options.timeout_ms);
+        structured["next"] = json!(NOT_LOADED_NEXT);
+        format!(
+            "navigated {tab_id} to {requested_url}, but it did not reach {} within {} ms (ready_state {}). {NOT_LOADED_NEXT}",
+            options.until.as_str(),
+            options.timeout_ms,
+            ready_state.unwrap_or("unknown")
+        )
+    };
+    ToolResult::text(text).with_structured(structured)
+}
+
+/// `Page.navigate` answered with an `errorText`.
+pub(crate) fn not_committed_result(
+    target_id: &str,
+    tab_id: &str,
+    requested_url: &str,
+    error_text: &str,
+) -> ToolResult {
+    ToolResult::error(format!(
+        "navigation_not_committed: {requested_url} failed with {error_text}. {NOT_COMMITTED_NEXT}"
+    ))
+    .with_structured(json!({
+        "status": "error",
+        "code": "navigation_not_committed",
+        "target_id": target_id,
+        "tab_id": tab_id,
+        "url": requested_url,
+        "error_text": error_text,
+        "next": NOT_COMMITTED_NEXT,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_default_to_domcontentloaded_and_fifteen_seconds() {
+        let options = parse_options(&json!({})).unwrap();
+        assert_eq!(options.until, WaitUntil::DomContentLoaded);
+        assert_eq!(options.timeout_ms, DEFAULT_TIMEOUT_MS);
+        let options = parse_options(&json!({"wait_until": "load", "timeout_ms": 0})).unwrap();
+        assert_eq!(options.until, WaitUntil::Load);
+        assert_eq!(options.timeout_ms, 0);
+        assert!(parse_options(&json!({"wait_until": "networkidle"})).is_err());
+        assert!(parse_options(&json!({"wait_until": 1})).is_err());
+        assert!(parse_options(&json!({"timeout_ms": -1})).is_err());
+        assert!(parse_options(&json!({"timeout_ms": MAX_TIMEOUT_MS + 1})).is_err());
+        assert!(parse_options(&json!({"timeout_ms": "15000"})).is_err());
+    }
+
+    #[test]
+    fn each_wait_point_accepts_only_its_ready_states() {
+        for (until, loading, interactive, complete) in [
+            (WaitUntil::Commit, true, true, true),
+            (WaitUntil::DomContentLoaded, false, true, true),
+            (WaitUntil::Load, false, false, true),
+        ] {
+            assert_eq!(until.satisfied_by("loading"), loading, "{until:?}");
+            assert_eq!(until.satisfied_by("interactive"), interactive, "{until:?}");
+            assert_eq!(until.satisfied_by("complete"), complete, "{until:?}");
+        }
+    }
+
+    #[test]
+    fn the_old_document_is_told_apart_by_time_origin_or_url() {
+        let old = DocProbe {
+            ready_state: "complete".into(),
+            url: "https://a.test/".into(),
+            time_origin: Some(1.0),
+        };
+        let same = old.clone();
+        assert!(!same.replaces(&old));
+        let reloaded = DocProbe {
+            time_origin: Some(2.0),
+            ..old.clone()
+        };
+        assert!(reloaded.replaces(&old));
+        let moved = DocProbe {
+            url: "https://b.test/".into(),
+            time_origin: None,
+            ..old.clone()
+        };
+        assert!(moved.replaces(&old));
+    }
+
+    #[test]
+    fn a_timeout_result_names_the_next_step_and_keeps_status_ok() {
+        let options = parse_options(&json!({})).unwrap();
+        let outcome = NavOutcome {
+            loaded: false,
+            last: Some(DocProbe {
+                ready_state: "loading".into(),
+                url: "https://slow.test/".into(),
+                time_origin: Some(3.0),
+            }),
+        };
+        let result = navigated_result("bt-1", "tab-1", "https://slow.test/", options, &outcome);
+        assert_ne!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["status"], "ok");
+        assert_eq!(structured["loaded"], false);
+        assert_eq!(structured["ready_state"], "loading");
+        assert_eq!(structured["next"], NOT_LOADED_NEXT);
+        assert_eq!(structured["timeout_ms"], DEFAULT_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn a_failed_address_is_navigation_not_committed() {
+        let result = not_committed_result(
+            "bt-1",
+            "tab-1",
+            "https://nope.invalid/",
+            "net::ERR_NAME_NOT_RESOLVED",
+        );
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "navigation_not_committed");
+        assert_eq!(structured["error_text"], "net::ERR_NAME_NOT_RESOLVED");
+    }
+}
