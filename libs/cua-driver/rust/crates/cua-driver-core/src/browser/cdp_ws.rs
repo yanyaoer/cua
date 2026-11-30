@@ -145,6 +145,22 @@ enum CallOutcome {
     Error { code: Option<i64>, message: String },
 }
 
+/// linux-sbx: drops a call's pending entry however the call ends, including
+/// the caller dropping the future (an outer timeout, a `select!`), which
+/// would otherwise leave the sender in the map for good (#550 F2c).
+struct PendingEntry<'a> {
+    pending: &'a StdMutex<HashMap<u64, oneshot::Sender<CallOutcome>>>,
+    id: u64,
+}
+
+impl Drop for PendingEntry<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
 /// State shared between the caller side and the reader task.
 struct Demux {
     pending: StdMutex<HashMap<u64, oneshot::Sender<CallOutcome>>>,
@@ -462,6 +478,10 @@ impl CdpConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.demux.pending.lock().unwrap().insert(id, tx);
+        let _entry = PendingEntry {
+            pending: &self.demux.pending,
+            id,
+        };
         // Close can race the initial check. If the reader cleared the
         // pending map just before this insertion, remove the orphaned
         // sender now instead of waiting for the call timeout.

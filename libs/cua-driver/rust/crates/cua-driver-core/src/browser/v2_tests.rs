@@ -735,7 +735,8 @@ pub(super) fn fixture_handler(state: SharedState) -> MockHandler {
                 "frameTree": {
                     "frame": {
                         "id": "F_MAIN",
-                        "loaderId": st.main_loader.clone(),
+                        "loaderId": super::nav_wait_tests::frame_tree_loader(&mut st.nav)
+                            .map_or_else(|| st.main_loader.clone(), str::to_owned),
                         "url": st.main_url.clone(),
                     },
                     "childFrames": [{
