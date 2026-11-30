@@ -16,7 +16,10 @@
 //! The probe tells the new document from the one being replaced by
 //! `performance.timeOrigin` (a fresh value for every document) or a changed
 //! `location.href`; the old document can still answer while the navigation is
-//! being committed, and its `complete` must not end the wait.
+//! being committed, and its `complete` must not end the wait. When that
+//! first probe did not answer, the main frame's committed `loaderId`
+//! (`Page.getFrameTree`) must equal the one `Page.navigate` returned before a
+//! probe counts as the new document.
 
 use std::time::Duration;
 
@@ -148,19 +151,19 @@ impl DocProbe {
     }
 }
 
+/// `call_with_timeout` bounds the reply itself, so it is not wrapped in a
+/// second timeout of the same length that would cancel it first (#550 F2c
+/// verifier F2).
 async fn probe_within(conn: &CdpConnection, session: &str, limit: Duration) -> Option<DocProbe> {
-    let reply = tokio::time::timeout(
-        limit,
-        conn.call_with_timeout(
+    let reply = conn
+        .call_with_timeout(
             Some(session),
             "Runtime.evaluate",
             json!({ "expression": PROBE_EXPRESSION, "returnByValue": true }),
             limit,
-        ),
-    )
-    .await
-    .ok()?
-    .ok()?;
+        )
+        .await
+        .ok()?;
     if reply.get("exceptionDetails").is_some() {
         return None;
     }
@@ -195,24 +198,60 @@ pub(crate) struct NavOutcome {
     pub(crate) last: Option<DocProbe>,
 }
 
+/// Whether the tab's main frame has committed the document `loader_id`
+/// names. `None` when the frame tree did not answer.
+async fn main_frame_loader_is(
+    conn: &CdpConnection,
+    session: &str,
+    loader_id: &str,
+    limit: Duration,
+) -> Option<bool> {
+    let reply = conn
+        .call_with_timeout(Some(session), "Page.getFrameTree", json!({}), limit)
+        .await
+        .ok()?;
+    let committed = reply.pointer("/frameTree/frame/loaderId")?.as_str()?;
+    Some(committed == loader_id)
+}
+
 /// Polls the tab until the navigation reaches `options.until` or the timeout
 /// runs out. `before` is the document probed before `Page.navigate`;
-/// `same_document` is a fragment or history navigation (`Page.navigate`
-/// returned no `loaderId`), which keeps the document.
+/// `loader_id` is the `loaderId` `Page.navigate` returned, absent for a
+/// fragment or history navigation, which keeps the document.
+///
+/// When the probe before the navigation did not answer, the old document
+/// cannot be recognised by its probe, so a document only counts as the new
+/// one once the main frame's committed `loaderId` is the navigation's
+/// (#550 F2c verifier F1). Without either, the wait runs out with
+/// `loaded: false` rather than report the old document as loaded.
 pub(crate) async fn wait(
     conn: &CdpConnection,
     session: &str,
     before: Option<&DocProbe>,
-    same_document: bool,
+    loader_id: Option<&str>,
     options: NavWaitOptions,
 ) -> NavOutcome {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(options.timeout_ms);
     let mut last = None;
+    // A fragment or history navigation keeps the document.
+    let mut committed = loader_id.is_none();
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let limit = remaining.clamp(Duration::from_millis(50), PROBE_TIMEOUT);
-        if let Some(now) = probe_within(conn, session, limit).await {
-            let new_document = same_document || before.is_none_or(|before| now.replaces(before));
+        if let (false, None, Some(loader_id)) = (committed, before, loader_id) {
+            // Checked before the probe: once the frame has committed, the
+            // probe that follows can only reach the new document.
+            committed = main_frame_loader_is(conn, session, loader_id, limit)
+                .await
+                .unwrap_or(false);
+        }
+        let probed = if committed || before.is_some() {
+            probe_within(conn, session, limit).await
+        } else {
+            None
+        };
+        if let Some(now) = probed {
+            let new_document = committed || before.is_some_and(|before| now.replaces(before));
             if new_document {
                 let done = options.until.satisfied_by(&now.ready_state);
                 last = Some(now);
@@ -352,6 +391,76 @@ mod tests {
             ..old.clone()
         };
         assert!(moved.replaces(&old));
+    }
+
+    /// A renderer that never answers: every call the wait made has timed out
+    /// and left no entry behind in the connection's pending map (#550 F2c
+    /// verifier F2). Real time, since the leak came from two timers racing.
+    #[tokio::test]
+    async fn an_unanswered_wait_leaves_no_pending_call() {
+        use crate::browser::wire::memory;
+
+        let (wire, mut peer) = memory::pair();
+        let conn = CdpConnection::from_wire(wire);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = seen.clone();
+        let server = tokio::spawn(async move {
+            while let Some(frame) = peer.sent.recv().await {
+                let v: Value = serde_json::from_str(&frame).unwrap();
+                let method = v["method"].as_str().unwrap_or_default().to_owned();
+                record.lock().unwrap().push(method);
+            }
+        });
+        let options = NavWaitOptions {
+            until: WaitUntil::DomContentLoaded,
+            timeout_ms: 400,
+        };
+        let before = DocProbe {
+            ready_state: "complete".into(),
+            url: "https://a.test/".into(),
+            time_origin: Some(1.0),
+        };
+        // The first probe answered (probes only) and it did not (frame tree
+        // only, then nothing is probed).
+        for before in [Some(&before), None] {
+            let outcome = wait(&conn, "S1", before, Some("L_NEW"), options).await;
+            assert!(!outcome.loaded);
+            assert_eq!(outcome.last, None);
+            assert_eq!(conn.pending_len(), 0, "before: {before:?}");
+        }
+        assert_eq!(probe(&conn, "S1").await, None);
+        assert_eq!(ready_state(&conn, "S1").await, None);
+        assert_eq!(conn.pending_len(), 0);
+        server.abort();
+        let methods = seen.lock().unwrap().clone();
+        assert!(
+            methods.iter().any(|m| m == "Runtime.evaluate"),
+            "{methods:?}"
+        );
+        assert!(
+            methods.iter().any(|m| m == "Page.getFrameTree"),
+            "{methods:?}"
+        );
+    }
+
+    /// A call dropped before its reply, as by an outer timeout, leaves no
+    /// pending entry (#550 F2c verifier F2; the guard is in `cdp_ws`).
+    #[tokio::test]
+    async fn a_cancelled_call_leaves_no_pending_call() {
+        use crate::browser::wire::memory;
+
+        let (wire, _peer) = memory::pair();
+        let conn = CdpConnection::from_wire(wire);
+        let call = conn.call_with_timeout(
+            Some("S1"),
+            "Runtime.evaluate",
+            json!({ "expression": PROBE_EXPRESSION, "returnByValue": true }),
+            Duration::from_secs(30),
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), call)
+            .await
+            .is_err());
+        assert_eq!(conn.pending_len(), 0);
     }
 
     #[test]
