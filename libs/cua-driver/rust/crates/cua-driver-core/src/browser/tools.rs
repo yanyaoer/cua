@@ -855,6 +855,7 @@ impl Tool for GetBrowserStateTool {
                             "page": {
                                 "url": outcome.url,
                                 "title": outcome.title,
+                                "ready_state": outcome.ready_state,
                             },
                             "outline": outcome.outline,
                             "refs": refs,
@@ -1464,7 +1465,11 @@ impl BrowserNavigateTool {
             name: "browser_navigate".into(),
             description: "Navigate one tab of an exactly-bound browser target to a \
                 new URL (http/https/about only). Refused for heuristic bindings. \
-                Navigation invalidates all p<snapshot>:<index> refs for the tab."
+                Navigation invalidates all p<snapshot>:<index> refs for the tab. \
+                Waits until wait_until (default domcontentloaded) or timeout_ms; a \
+                wait that runs out returns loaded:false and ready_state without \
+                stopping the page. An address or network failure is reported as \
+                navigation_not_committed."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -1482,6 +1487,13 @@ impl BrowserNavigateTool {
             idempotent: false,
             open_world: true,
         };
+        let mut def = def;
+        // linux-sbx: the navigation wait's options (#550 F2c).
+        if let Some(properties) = def.input_schema["properties"].as_object_mut() {
+            for (name, schema) in super::nav_wait::schema_properties() {
+                properties.insert(name.to_owned(), schema);
+            }
+        }
         Self { def, engine }
     }
 }
@@ -1538,6 +1550,10 @@ impl Tool for BrowserNavigateTool {
                 "browser_navigate only accepts http/https/about URLs, got: {url}"
             ));
         }
+        let wait_options = match super::nav_wait::parse_options(&args) {
+            Ok(options) => options,
+            Err(message) => return ToolResult::error(message),
+        };
 
         let _mutation = match self
             .engine
@@ -1556,6 +1572,7 @@ impl Tool for BrowserNavigateTool {
             Err(refusal) => return refusal.to_tool_result(),
         };
 
+        let before = super::nav_wait::probe(&validated.conn, &validated.cdp_session).await;
         match validated
             .conn
             .call(
@@ -1566,20 +1583,25 @@ impl Tool for BrowserNavigateTool {
             .await
         {
             Ok(result) => {
-                if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
-                    return ToolResult::error(format!("navigation failed: {err_text}"));
-                }
-                // Refs die with the old document.
+                // Refs die with the old document (an error page replaces it too).
                 self.engine
                     .store
                     .invalidate_tab_snapshots(&session, &target_id, &tab_id);
-                ToolResult::text(format!("navigated {tab_id} to {url}")).with_structured(json!({
-                    "status": "ok",
-                    "target_id": target_id,
-                    "tab_id": tab_id,
-                    "url": url,
-                    "refs_invalidated": true,
-                }))
+                if let Some(err_text) = result.get("errorText").and_then(Value::as_str) {
+                    return super::nav_wait::not_committed_result(
+                        &target_id, &tab_id, &url, err_text,
+                    );
+                }
+                let same_document = result.get("loaderId").is_none();
+                let outcome = super::nav_wait::wait(
+                    &validated.conn,
+                    &validated.cdp_session,
+                    before.as_ref(),
+                    same_document,
+                    wait_options,
+                )
+                .await;
+                super::nav_wait::navigated_result(&target_id, &tab_id, &url, wait_options, &outcome)
             }
             Err(e) => ToolResult::error(format!("Page.navigate failed: {e}")),
         }

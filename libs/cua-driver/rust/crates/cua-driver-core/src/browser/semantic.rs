@@ -90,6 +90,8 @@ struct DomMeta {
     transparent: bool,
     parent_backend_node_id: Option<i64>,
     frame_id: Option<String>,
+    /// linux-sbx: a link's resolved outline `href` (#550 F2c).
+    href: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -126,6 +128,8 @@ pub(crate) struct SemanticNode {
     pub(crate) role: String,
     pub(crate) name: Option<String>,
     pub(crate) value: Option<String>,
+    /// linux-sbx: a link's destination for the outline line (#550 F2c).
+    pub(crate) href: Option<String>,
     pub(crate) states: BTreeMap<String, Value>,
     pub(crate) frame: FrameRef,
     pub(crate) visibility: BrowserVisibility,
@@ -313,6 +317,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
         inherited_hidden: bool,
         parent_backend_node_id: Option<i64>,
         inherited_frame_id: Option<&str>,
+        inherited_base_url: Option<&str>,
         order: &mut usize,
         index: &mut DomIndex,
     ) {
@@ -329,6 +334,14 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
         } else {
             inherited_frame_id
         };
+        let base_url = if node_type == 9 {
+            node.get("baseURL")
+                .or_else(|| node.get("documentURL"))
+                .and_then(Value::as_str)
+                .or(inherited_base_url)
+        } else {
+            inherited_base_url
+        };
         if let Some(backend) = backend_node_id {
             let tag = node
                 .get("nodeName")
@@ -338,6 +351,10 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
             if node_type == 1 && hidden && !inherited_hidden {
                 index.css_hidden_count += 1;
             }
+            let href = matches!(tag.as_str(), "a" | "area")
+                .then(|| attrs.get("href"))
+                .flatten()
+                .and_then(|raw| super::outline_href::outline_href(raw, base_url));
             index.nodes.insert(
                 backend,
                 DomMeta {
@@ -348,6 +365,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                     transparent,
                     parent_backend_node_id,
                     frame_id: frame_id.map(str::to_owned),
+                    href,
                 },
             );
             *order += 1;
@@ -359,6 +377,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                     hidden,
                     backend_node_id.or(parent_backend_node_id),
                     frame_id,
+                    base_url,
                     order,
                     index,
                 );
@@ -374,6 +393,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                     hidden,
                     backend_node_id.or(parent_backend_node_id),
                     frame_id,
+                    base_url,
                     order,
                     index,
                 );
@@ -385,6 +405,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
                 hidden,
                 backend_node_id.or(parent_backend_node_id),
                 content_document.get("frameId").and_then(Value::as_str),
+                base_url,
                 order,
                 index,
             );
@@ -398,6 +419,7 @@ pub(crate) fn build_dom_index(root: &Value) -> DomIndex {
         false,
         None,
         root.get("frameId").and_then(Value::as_str),
+        None,
         &mut order,
         &mut index,
     );
@@ -584,6 +606,7 @@ pub(crate) fn compose_accessibility_tree(
             role,
             name,
             value,
+            href: dom_meta.and_then(|meta| meta.href.clone()),
             states,
             frame: frame.clone(),
             visibility,
@@ -727,6 +750,7 @@ fn supplement_dom_actions(
                 .get("value")
                 .cloned()
                 .and_then(clean_semantic_text),
+            href: meta.href.clone(),
             states,
             frame: frame.clone(),
             visibility,
@@ -1200,6 +1224,10 @@ fn render_outline(nodes: &[SemanticNode], selected: &HashSet<usize>) -> String {
                 line.push_str(value);
             }
         }
+        if let Some(href) = &node.href {
+            line.push_str(" href=");
+            line.push_str(href);
+        }
         if !node.states.is_empty() {
             let states = node
                 .states
@@ -1230,6 +1258,7 @@ mod tests {
             transparent: false,
             parent_backend_node_id: None,
             frame_id: None,
+            href: None,
         };
         assert_eq!(
             action_kinds("textbox", Some(&dom), &BTreeMap::new(), None),

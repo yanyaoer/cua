@@ -555,6 +555,10 @@ pub(crate) struct SemanticSnapshotOutcome {
     pub omissions: OmissionCounts,
     pub continuation: Option<String>,
     pub oopif: OopifStatus,
+    /// linux-sbx: `document.readyState` when a fresh snapshot was taken
+    /// (#550 F2c); `None` for a continuation page or a renderer that did not
+    /// answer.
+    pub ready_state: Option<String>,
 }
 
 pub(crate) struct BrowserTabScreenshot {
@@ -3001,6 +3005,7 @@ impl BrowserEngine {
                 omissions: page.omissions,
                 continuation: page.next_offset.map(|_| format!("bc-{}", Uuid::new_v4())),
                 oopif,
+                ready_state: None,
             },
             stored_refs,
         )
@@ -3304,7 +3309,7 @@ impl BrowserEngine {
         } else {
             "viewport"
         };
-        let (outcome, refs) = self.semantic_outcome(
+        let (mut outcome, refs) = self.semantic_outcome(
             snapshot_id,
             url.clone(),
             title.clone(),
@@ -3314,6 +3319,7 @@ impl BrowserEngine {
             oopif,
             0,
         );
+        outcome.ready_state = super::nav_wait::ready_state(&conn, &cdp_session).await;
         let continuation_token = outcome.continuation.clone();
         self.store
             .update_target(session, target_id, |stored_target| {
