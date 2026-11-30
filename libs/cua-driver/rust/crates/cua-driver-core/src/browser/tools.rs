@@ -1592,12 +1592,11 @@ impl Tool for BrowserNavigateTool {
                         &target_id, &tab_id, &url, err_text,
                     );
                 }
-                let same_document = result.get("loaderId").is_none();
                 let outcome = super::nav_wait::wait(
                     &validated.conn,
                     &validated.cdp_session,
                     before.as_ref(),
-                    same_document,
+                    result.get("loaderId").and_then(Value::as_str),
                     wait_options,
                 )
                 .await;
