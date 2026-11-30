@@ -54,6 +54,10 @@ pub mod managed_policy;
 pub(crate) mod mock_cdp;
 mod motion_policy;
 mod mutation;
+pub(crate) mod nav_wait;
+#[cfg(test)]
+mod nav_wait_tests;
+mod outline_href;
 pub mod platform;
 pub mod pointer;
 mod prepare;

@@ -149,6 +149,8 @@ pub(super) struct FixtureState {
     probe_reply_ready: Option<Arc<tokio::sync::Notify>>,
     /// Drop the primary tab target T1 from `Target.getTargets`.
     omit_primary_target: bool,
+    /// linux-sbx: the document `browser_navigate` waits for (#550 F2c).
+    pub(super) nav: super::nav_wait_tests::NavFixture,
     /// Make `Browser.getWindowForTarget` for T1 answer this CDP error.
     primary_window_error: Option<(i64, String)>,
     /// A page-owned JavaScript dialog is open in T1: `Page.enable` on a tab
@@ -250,6 +252,7 @@ impl Default for FixtureState {
             dom_click_reads_before_failure: None,
             dom_click_readback_delay: None,
             calls: Vec::new(),
+            nav: Default::default(),
         }
     }
 }
@@ -954,10 +957,17 @@ pub(super) fn fixture_handler(state: SharedState) -> MockHandler {
             "Page.captureScreenshot" if is_tab => {
                 MockReply::ok(json!({"data": st.screenshot_data.clone()}))
             }
-            "Page.navigate" if is_tab => MockReply::ok(json!({
-                "frameId": "F_MAIN",
-                "loaderId": "L_MAIN_NAVIGATED",
-            })),
+            "Page.navigate" if is_tab => super::nav_wait_tests::navigate(&mut st.nav, &call.params),
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    .as_str()
+                    .is_some_and(|expression| {
+                        expression.contains(super::nav_wait::NAV_PROBE_MARKER)
+                    }) =>
+            {
+                let main_url = st.main_url.clone();
+                super::nav_wait_tests::probe(&mut st.nav, &main_url)
+            }
             "Target.setAutoAttach" if is_tab => {
                 if call.params["autoAttach"].as_bool() == Some(false) {
                     return MockReply::ok(json!({}));
@@ -1619,7 +1629,7 @@ pub(super) struct Fixture {
     setup_invoked: Arc<AtomicBool>,
 }
 
-async fn fixture_with(configure: impl FnOnce(&mut FixtureState)) -> Fixture {
+pub(super) async fn fixture_with(configure: impl FnOnce(&mut FixtureState)) -> Fixture {
     fixture_with_platform(configure, false).await
 }
 
@@ -1812,7 +1822,7 @@ async fn attach_fixture(
     )
 }
 
-fn structured(result: &ToolResult) -> &Value {
+pub(super) fn structured(result: &ToolResult) -> &Value {
     result
         .structured_content
         .as_ref()
@@ -1821,7 +1831,7 @@ fn structured(result: &ToolResult) -> &Value {
 
 const SESSION: &str = "run-v2";
 
-async fn bind(f: &Fixture) -> (String, String) {
+pub(super) async fn bind(f: &Fixture) -> (String, String) {
     let tool = GetBrowserStateTool::new(f.engine.clone());
     let result = tool
         .invoke(json!({ "pid": 1, "window_id": 7, "session": SESSION }))
@@ -2785,7 +2795,7 @@ async fn snapshot(f: &Fixture, target_id: &str, tab_id: &str) -> Value {
     structured(&result).clone()
 }
 
-async fn semantic_snapshot(f: &Fixture, target_id: &str, tab_id: &str) -> Value {
+pub(super) async fn semantic_snapshot(f: &Fixture, target_id: &str, tab_id: &str) -> Value {
     let tool = GetBrowserStateTool::new(f.engine.clone());
     let result = tool
         .invoke(json!({
@@ -2833,7 +2843,7 @@ fn ref_of(snapshot: &Value, frame: &str, label_fragment: &str) -> String {
         .to_owned()
 }
 
-fn recorded_calls(f: &Fixture, method: &str) -> Vec<(Option<String>, Value)> {
+pub(super) fn recorded_calls(f: &Fixture, method: &str) -> Vec<(Option<String>, Value)> {
     f.state
         .lock()
         .unwrap()
@@ -3043,7 +3053,12 @@ async fn semantic_background_tab_with_layout_is_not_flagged() {
     assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 0, "{snap}");
     assert_eq!(snap["snapshot"]["hint"], Value::Null, "{snap}");
     assert_eq!(snap["snapshot"]["omitted"]["css_hidden"], 320);
-    assert!(recorded_calls(&f, "Runtime.evaluate").is_empty());
+    // linux-sbx: only the ready_state read, no visibility probe (#550 F2c).
+    assert!(recorded_calls(&f, "Runtime.evaluate")
+        .iter()
+        .all(|(_, params)| params["expression"]
+            .as_str()
+            .is_some_and(|e| e.contains(super::nav_wait::NAV_PROBE_MARKER))));
 }
 
 #[tokio::test]
@@ -3088,7 +3103,15 @@ async fn semantic_visible_tab_without_layout_is_not_flagged() {
     assert_eq!(snap["snapshot"]["complete"], true, "{snap}");
     assert_eq!(snap["snapshot"]["omitted"]["not_rendered"], 0, "{snap}");
     assert_eq!(snap["snapshot"]["hint"], Value::Null, "{snap}");
-    let probes = recorded_calls(&f, "Runtime.evaluate");
+    // linux-sbx: the snapshot's ready_state read is the other probe (#550 F2c).
+    let probes: Vec<_> = recorded_calls(&f, "Runtime.evaluate")
+        .into_iter()
+        .filter(|(_, params)| {
+            !params["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains(super::nav_wait::NAV_PROBE_MARKER))
+        })
+        .collect();
     assert_eq!(probes.len(), 1, "{probes:?}");
     assert_eq!(
         probes[0].1["expression"],
@@ -6311,7 +6334,7 @@ async fn a_failed_single_line_probe_refuses_before_typing() {
 
 // ── browser_find ─────────────────────────────────────────────────────────────
 
-async fn find(f: &Fixture, target_id: &str, tab_id: &str, extra: Value) -> Value {
+pub(super) async fn find(f: &Fixture, target_id: &str, tab_id: &str, extra: Value) -> Value {
     let mut args = json!({ "target_id": target_id, "tab_id": tab_id, "session": SESSION });
     args.as_object_mut()
         .unwrap()

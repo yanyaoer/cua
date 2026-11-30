@@ -231,6 +231,19 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         browser_tab["inputSchema"]["required"],
         serde_json::json!(["action", "session", "target_id"]),
     );
+    // linux-sbx: browser_navigate waits for the page (#550 F2c).
+    let navigate = tools
+        .iter()
+        .find(|tool| tool["name"] == "browser_navigate")
+        .expect("browser_navigate not found in tools/list");
+    assert_eq!(
+        navigate["inputSchema"]["properties"]["wait_until"]["enum"],
+        serde_json::json!(["commit", "domcontentloaded", "load"]),
+    );
+    assert_eq!(
+        navigate["inputSchema"]["properties"]["timeout_ms"]["default"],
+        15000
+    );
     for (name, required) in [
         ("browser_prepare", &[][..]),
         ("browser_navigate", &["target_id", "tab_id", "url"][..]),
