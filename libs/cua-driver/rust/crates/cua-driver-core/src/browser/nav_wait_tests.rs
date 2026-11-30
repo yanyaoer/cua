@@ -37,6 +37,9 @@ pub(super) struct NavFixture {
     pub(super) stale_probes: u32,
     /// Probes answered since the last `Page.navigate`.
     pub(super) probes_after_navigate: usize,
+    /// The probe before `Page.navigate` fails (a renderer that did not
+    /// answer in time).
+    pub(super) first_probe_fails: bool,
     navigated: bool,
     /// Bumped by every cross-document navigation (`performance.timeOrigin`).
     document: u32,
@@ -52,6 +55,7 @@ impl Default for NavFixture {
             same_document: false,
             stale_probes: 0,
             probes_after_navigate: 0,
+            first_probe_fails: false,
             navigated: false,
             document: 0,
             url: None,
@@ -87,18 +91,40 @@ pub(super) fn navigate(nav: &mut NavFixture, params: &Value) -> MockReply {
     }))
 }
 
+/// The main frame's committed `loaderId` for `Page.getFrameTree`, when a
+/// navigation of this fixture committed one; `None` keeps the fixture's own.
+/// Before the commit it counts as one of the `stale_probes`.
+pub(super) fn frame_tree_loader(nav: &mut NavFixture) -> Option<&'static str> {
+    if !nav.navigated || nav.same_document {
+        return None;
+    }
+    if nav.stale_probes > 0 {
+        stale_answer(nav);
+        return None;
+    }
+    Some("L_MAIN_NAVIGATED")
+}
+
+/// One more answer from the old document; the navigation commits after the
+/// last one.
+fn stale_answer(nav: &mut NavFixture) {
+    nav.stale_probes -= 1;
+    if nav.stale_probes == 0 {
+        nav.document += 1;
+        nav.url = nav.pending_url.take();
+    }
+}
+
 pub(super) fn probe(nav: &mut NavFixture, main_url: &str) -> MockReply {
+    if !nav.navigated && nav.first_probe_fails {
+        return MockReply::err(-32000, "Execution context was destroyed.");
+    }
     if nav.navigated {
         nav.probes_after_navigate += 1;
     }
     if nav.navigated && nav.stale_probes > 0 {
-        nav.stale_probes -= 1;
         let reply = old_document(nav, main_url);
-        if nav.stale_probes == 0 {
-            // The navigation commits after this answer.
-            nav.document += 1;
-            nav.url = nav.pending_url.take();
-        }
+        stale_answer(nav);
         return reply;
     }
     let ready_state = if nav.document == 0 && !nav.same_document {
@@ -263,6 +289,46 @@ async fn navigating_to_the_current_url_waits_for_the_new_document() {
         4,
         "two stale, loading, interactive"
     );
+}
+
+#[tokio::test]
+async fn an_unanswered_first_probe_waits_for_the_committed_loader() {
+    // Without the first probe the old document cannot be recognised by its
+    // probe; its `complete` must not end the wait (#550 F2c verifier F1).
+    let f = fixture_with(|st| {
+        st.nav.first_probe_fails = true;
+        st.nav.stale_probes = 2;
+        st.nav.states = VecDeque::from(["loading", "interactive"]);
+    })
+    .await;
+    let (result, _, _) = navigate_with(&f, json!({ "timeout_ms": 2000 })).await;
+    assert_eq!(result["loaded"], true, "{result}");
+    assert_eq!(result["ready_state"], "interactive", "{result}");
+    assert_eq!(result["url"], "https://fixture.test/next", "{result}");
+    assert_eq!(
+        probes_after_navigate(&f),
+        2,
+        "the old document is not probed: loading, interactive"
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_first_probe_and_no_commit_is_not_loaded() {
+    let f = fixture_with(|st| {
+        st.nav.first_probe_fails = true;
+        st.nav.stale_probes = u32::MAX;
+    })
+    .await;
+    let (result, is_error, elapsed) = navigate_with(&f, json!({ "timeout_ms": 600 })).await;
+    assert!(!is_error, "{result}");
+    assert_eq!(result["loaded"], false, "{result}");
+    assert_eq!(
+        result["ready_state"],
+        Value::Null,
+        "the old document's state is not reported: {result}"
+    );
+    assert_eq!(result["url"], "https://fixture.test/next", "{result}");
+    assert!(elapsed >= 550, "returned after {elapsed} ms");
 }
 
 #[tokio::test]
