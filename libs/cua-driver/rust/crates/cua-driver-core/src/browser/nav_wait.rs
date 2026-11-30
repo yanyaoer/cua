@@ -151,19 +151,40 @@ impl DocProbe {
     }
 }
 
-/// `call_with_timeout` bounds the reply itself, so it is not wrapped in a
-/// second timeout of the same length that would cancel it first (#550 F2c
-/// verifier F2).
+/// One CDP call bounded end to end: the deadline covers writing the frame as
+/// well as waiting for the reply. `call_with_timeout` starts its own timer
+/// only once the frame is written, so a writer held by another call or a peer
+/// that stopped reading would otherwise outlast the navigation's timeout
+/// (#550 F2c verifier F3). Dropping the call is safe: the `PendingEntry`
+/// guard in `cdp_ws` removes its pending entry (#550 F2c verifier F2).
+async fn call_within(
+    conn: &CdpConnection,
+    session: &str,
+    method: &str,
+    params: Value,
+    limit: Duration,
+) -> anyhow::Result<Value> {
+    match tokio::time::timeout(
+        limit,
+        conn.call_with_timeout(Some(session), method, params, limit),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(_) => anyhow::bail!("CDP {method} did not answer within {limit:?}"),
+    }
+}
+
 async fn probe_within(conn: &CdpConnection, session: &str, limit: Duration) -> Option<DocProbe> {
-    let reply = conn
-        .call_with_timeout(
-            Some(session),
-            "Runtime.evaluate",
-            json!({ "expression": PROBE_EXPRESSION, "returnByValue": true }),
-            limit,
-        )
-        .await
-        .ok()?;
+    let reply = call_within(
+        conn,
+        session,
+        "Runtime.evaluate",
+        json!({ "expression": PROBE_EXPRESSION, "returnByValue": true }),
+        limit,
+    )
+    .await
+    .ok()?;
     if reply.get("exceptionDetails").is_some() {
         return None;
     }
@@ -206,8 +227,7 @@ async fn main_frame_loader_is(
     loader_id: &str,
     limit: Duration,
 ) -> Option<bool> {
-    let reply = conn
-        .call_with_timeout(Some(session), "Page.getFrameTree", json!({}), limit)
+    let reply = call_within(conn, session, "Page.getFrameTree", json!({}), limit)
         .await
         .ok()?;
     let committed = reply.pointer("/frameTree/frame/loaderId")?.as_str()?;
@@ -246,7 +266,16 @@ pub(crate) async fn wait(
                 .unwrap_or(false);
         }
         let probed = if committed || before.is_some() {
-            probe_within(conn, session, limit).await
+            // The frame-tree check above spent part of the budget; the probe
+            // gets what is left, not the limit it started with (#550 F2c
+            // verifier F3).
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            probe_within(
+                conn,
+                session,
+                left.clamp(Duration::from_millis(50), PROBE_TIMEOUT),
+            )
+            .await
         } else {
             None
         };
@@ -461,6 +490,53 @@ mod tests {
             .await
             .is_err());
         assert_eq!(conn.pending_len(), 0);
+    }
+
+    /// A writer that never finishes writing the frame, as when another call
+    /// holds the socket or the peer stopped reading. The wait must still
+    /// return within its timeout instead of outlasting it, and the cancelled
+    /// call must leave no pending entry (#550 F2c verifier F3).
+    #[tokio::test]
+    async fn a_blocked_send_cannot_outlast_the_wait_timeout() {
+        use crate::browser::wire::{Wire, WireReceiver, WireSender};
+        use futures_util::future::BoxFuture;
+
+        struct StalledSender;
+
+        impl WireSender for StalledSender {
+            fn send_text(&self, _text: String) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let wire = Wire {
+            sender: Box::new(StalledSender),
+            receiver: Box::pin(futures_util::stream::pending::<String>()) as WireReceiver,
+        };
+        let conn = CdpConnection::from_wire(wire);
+        let options = NavWaitOptions {
+            until: WaitUntil::DomContentLoaded,
+            timeout_ms: 150,
+        };
+        // A fragment navigation probes straight away; a cross-document one
+        // asks the frame tree first. Both stall in the send.
+        for loader_id in [None, Some("L_NEW")] {
+            let started = std::time::Instant::now();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                wait(&conn, "S1", None, loader_id, options),
+            )
+            .await
+            .expect("the wait returned while the send was still blocked");
+            assert!(!outcome.loaded);
+            assert_eq!(outcome.last, None);
+            assert_eq!(conn.pending_len(), 0, "loader: {loader_id:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]
