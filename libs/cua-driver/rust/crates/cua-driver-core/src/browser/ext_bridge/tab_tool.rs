@@ -29,11 +29,13 @@ use serde_json::{json, Value};
 use super::bridge;
 use super::endpoint::{self, Endpoint};
 use super::tabs::{self, Owner};
-use crate::browser::engine::BrowserEngine;
+use crate::browser::engine::{BrowserEngine, TabScreenshotRequest};
+use crate::image_utils::ScreenshotEncoding;
 use crate::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use crate::browser::store::{TabRecord, TargetRecord};
 use crate::browser::tools::{
-    browser_protected_resource_scope, browser_resource_ownership, with_tab_screenshot,
+    browser_protected_resource_scope, browser_resource_ownership, capture_error_result,
+    with_tab_screenshot,
 };
 use crate::browser::types::EndpointTransport;
 use crate::protocol::ToolResult;
@@ -355,13 +357,20 @@ impl BrowserTabTool {
         if let Err(refusal) = bridge_binding(&self.engine, session, target_id) {
             return refusal.to_tool_result();
         }
+        // This action takes no image options: the documented default of
+        // TabScreenshotRequest is the full viewport at native resolution, PNG.
+        let request = TabScreenshotRequest {
+            max_dim: 0,
+            encoding: ScreenshotEncoding::Png,
+            clip: None,
+        };
         let screenshot = match self
             .engine
-            .capture_tab_screenshot(session, target_id, tab_id)
+            .capture_tab_screenshot(session, target_id, tab_id, request)
             .await
         {
             Ok(screenshot) => screenshot,
-            Err(refusal) => return refusal.to_tool_result(),
+            Err(error) => return capture_error_result(error),
         };
         let result = ToolResult::text(format!(
             "screenshot of tab {tab_id}: {}x{}",

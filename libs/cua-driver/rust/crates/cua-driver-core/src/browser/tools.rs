@@ -456,7 +456,7 @@ const SCREENSHOT_OPTION_FIELDS: [&str; 4] = [
 ];
 
 /// Map a failed tab capture onto the tool's two error shapes.
-fn capture_error_result(error: CaptureTabScreenshotError) -> ToolResult {
+pub(crate) fn capture_error_result(error: CaptureTabScreenshotError) -> ToolResult {
     match error {
         CaptureTabScreenshotError::InvalidArguments(detail) => {
             invalid_browser_state_arguments(detail)
