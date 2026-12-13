@@ -159,6 +159,14 @@ impl Endpoint {
         }
     }
 
+    pub(super) async fn activate_tab(&self, tab: u64) -> Result<(), String> {
+        self.state
+            .request("tab.activate", Some(tab), None)
+            .await
+            .map(|_| ())
+            .map_err(|failure| failure.to_string())
+    }
+
     /// Closes a tab (`tab.close`). A tab that is already gone counts as
     /// closed.
     pub async fn close_tab(&self, tab: u64) -> Result<(), String> {

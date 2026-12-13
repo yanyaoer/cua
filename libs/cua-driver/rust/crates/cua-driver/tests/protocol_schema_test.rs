@@ -225,7 +225,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     );
     assert_eq!(
         browser_tab["inputSchema"]["properties"]["action"]["enum"],
-        serde_json::json!(["open", "close", "list", "screenshot"]),
+        serde_json::json!(["open", "close", "list", "screenshot", "activate"]),
     );
     assert_eq!(
         browser_tab["inputSchema"]["required"],

@@ -30,7 +30,6 @@ use super::bridge;
 use super::endpoint::{self, Endpoint};
 use super::tabs::{self, Owner};
 use crate::browser::engine::{BrowserEngine, TabScreenshotRequest};
-use crate::image_utils::ScreenshotEncoding;
 use crate::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use crate::browser::store::{TabRecord, TargetRecord};
 use crate::browser::tools::{
@@ -38,6 +37,7 @@ use crate::browser::tools::{
     with_tab_screenshot,
 };
 use crate::browser::types::EndpointTransport;
+use crate::image_utils::ScreenshotEncoding;
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef};
 use crate::tool_args::ArgsExt;
@@ -45,6 +45,7 @@ use crate::tool_args::ArgsExt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Open,
+    Activate,
     Close,
     List,
     Screenshot,
@@ -54,11 +55,12 @@ impl Action {
     fn parse(args: &Value) -> Result<Self, String> {
         match args.get("action").and_then(Value::as_str) {
             Some("open") => Ok(Self::Open),
+            Some("activate") => Ok(Self::Activate),
             Some("close") => Ok(Self::Close),
             Some("list") => Ok(Self::List),
             Some("screenshot") => Ok(Self::Screenshot),
             Some(other) => Err(format!(
-                "action must be open, close, list or screenshot, got {other:?}"
+                "action must be open, activate, close, list or screenshot, got {other:?}"
             )),
             None => Err("Missing required field: action".into()),
         }
@@ -67,6 +69,7 @@ impl Action {
     fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::Activate => "activate",
             Self::Close => "close",
             Self::List => "list",
             Self::Screenshot => "screenshot",
@@ -160,10 +163,10 @@ impl BrowserTabTool {
                 input_schema: json!({
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["open", "close", "list", "screenshot"], "description": "open a tab, close one of this session's tabs, list the tabs this session may use, or capture a tab's viewport." },
+                        "action": { "type": "string", "enum": ["open", "close", "list", "screenshot", "activate"], "description": "Open, close, list or capture tabs. activate focuses a tab owned by this session and its window." },
                         "session": crate::browser::required_session_schema(),
                         "target_id": { "type": "string", "description": "Opaque target id minted by get_browser_state." },
-                        "tab_id": { "type": "string", "description": "Tab to close or capture (close, screenshot)." },
+                        "tab_id": { "type": "string", "description": "Tab to close, activate or capture." },
                         "url": { "type": "string", "description": "Address to open (open): http, https or exactly about:blank." },
                         "active": { "type": "boolean", "default": true, "description": "Make the new tab the window's selected tab (open)." }
                     },
@@ -304,12 +307,12 @@ impl BrowserTabTool {
         }))
     }
 
-    async fn close(
+    fn owned_tab(
         &self,
         session: &str,
         target_id: &str,
         tab_id: &str,
-    ) -> Result<Value, BrowserRefusal> {
+    ) -> Result<(Endpoint, u64), BrowserRefusal> {
         let (record, endpoint) = bridge_binding(&self.engine, session, target_id)?;
         let not_found = || {
             refuse(
@@ -326,12 +329,54 @@ impl BrowserTabTool {
         if endpoint.owners().owner(tab) != Some(Owner::Session(session.to_owned())) {
             return Err(refuse(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!(
-                    "tab {tab_id} was not opened by this session; only its own tabs can be closed"
-                ),
+                format!("tab {tab_id} was not opened by this session"),
                 "tab_not_owned_by_session",
             ));
         }
+        Ok((endpoint, tab))
+    }
+
+    async fn activate(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+    ) -> Result<Value, BrowserRefusal> {
+        let (endpoint, tab) = self.owned_tab(session, target_id, tab_id)?;
+        endpoint.activate_tab(tab).await.map_err(|error| {
+            let (code, reason) = match error.split_once(':').map(|(code, _)| code) {
+                Some("tab_gone") => (BrowserRefusalCode::BrowserTabNotFound, "tab_not_found"),
+                Some("timeout") => (
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    "tab_activate_timeout",
+                ),
+                _ => (
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    "tab_activate_failed",
+                ),
+            };
+            refuse(
+                code,
+                format!("the extension could not activate the tab: {error}"),
+                reason,
+            )
+        })?;
+        Ok(json!({
+            "status": "ok",
+            "action": "activate",
+            "target_id": target_id,
+            "tab_id": tab_id,
+            "activated": true,
+        }))
+    }
+
+    async fn close(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: &str,
+    ) -> Result<Value, BrowserRefusal> {
+        let (endpoint, tab) = self.owned_tab(session, target_id, tab_id)?;
         endpoint.close_tab(tab).await.map_err(|error| {
             refuse(
                 BrowserRefusalCode::BrowserRouteUnavailable,
@@ -457,14 +502,14 @@ impl Tool for BrowserTabTool {
         }
         let action = Action::parse(args)?;
         match action {
-            Action::Close | Action::Screenshot => {
+            Action::Close | Action::Activate | Action::Screenshot => {
                 let mut scope =
                     browser_protected_resource_scope(&self.engine, args, "browser_tab").await?;
                 if let Some(scope) = scope.as_mut() {
-                    scope["action_class"] = json!(if action == Action::Close {
-                        "tab_close"
-                    } else {
-                        "page_observation"
+                    scope["action_class"] = json!(match action {
+                        Action::Close => "tab_close",
+                        Action::Activate => "tab_activate",
+                        _ => "page_observation",
                     });
                 }
                 Ok(scope)
@@ -499,16 +544,19 @@ impl Tool for BrowserTabTool {
             Err(error) => return error,
         };
         let tab_id = match action {
-            Action::Close | Action::Screenshot => match args.require_str("tab_id") {
-                Ok(value) => value,
-                Err(error) => return error,
-            },
+            Action::Close | Action::Activate | Action::Screenshot => {
+                match args.require_str("tab_id") {
+                    Ok(value) => value,
+                    Err(error) => return error,
+                }
+            }
             Action::Open | Action::List => String::new(),
         };
         let outcome = match action {
             Action::Open => self.open(&session, &target_id, &args).await,
             Action::List => self.list(&session, &target_id).await,
             Action::Close => self.close(&session, &target_id, &tab_id).await,
+            Action::Activate => self.activate(&session, &target_id, &tab_id).await,
             Action::Screenshot => return self.screenshot(&session, &target_id, &tab_id).await,
         };
         match outcome {
@@ -552,9 +600,9 @@ mod tests {
     #[test]
     fn actions_parse_and_unknown_ones_are_named() {
         assert_eq!(Action::parse(&json!({"action": "open"})), Ok(Action::Open));
-        assert!(Action::parse(&json!({"action": "activate"}))
+        assert!(Action::parse(&json!({"action": "claim"}))
             .unwrap_err()
-            .contains("\"activate\""));
+            .contains("\"claim\""));
         assert!(Action::parse(&json!({})).is_err());
     }
 }
