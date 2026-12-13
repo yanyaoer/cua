@@ -86,6 +86,7 @@ struct Model {
     /// response; the test answers it by hand, the way Chrome lists a new tab
     /// before the extension's response reaches the driver.
     hold_open: bool,
+    activation_error: Option<&'static str>,
 }
 
 /// A scripted reaction for one forwarded CDP call, tried before the fixture.
@@ -112,6 +113,7 @@ impl Extension {
             next: TAB,
             revoked: Vec::new(),
             hold_open: false,
+            activation_error: None,
         }));
         let seen = received.clone();
         let model = tabs.clone();
@@ -252,7 +254,10 @@ fn answer(
             }
             ok(json!({}))
         }
-        "tab.activate" => ok(json!({})),
+        "tab.activate" => match model.lock().unwrap().activation_error {
+            Some(code) => Some(json!({"ok": false, "error": {"code": code, "message": "failed"}})),
+            None => ok(json!({})),
+        },
         "tab.open" => {
             let mut model = model.lock().unwrap();
             model.next += 1;
@@ -2034,6 +2039,65 @@ async fn browser_tab_screenshot_keeps_earlier_refs_live() {
     let typed = type_into(input).await;
     assert_eq!(typed["status"], "refused", "{typed}");
     assert_eq!(typed["refusal"]["code"], "browser_ref_stale", "{typed}");
+}
+
+#[tokio::test]
+async fn activate_requires_a_live_session_owned_tab() {
+    let (h, target, owned) = two_sessions("focus-a", "focus-b").await;
+    let (other, bound) = bind_as(&h, "focus-b").await;
+    let shared = &bound["tabs"][0]["tab_id"];
+    let activate =
+        |target: &str, tab: &str| json!({"action": "activate", "target_id": target, "tab_id": tab});
+    let denied = tab_as(&h, "focus-b", activate(&other, shared.as_str().unwrap())).await;
+    assert_eq!(
+        denied["refusal"]["detail"]["reason"],
+        "tab_not_owned_by_session"
+    );
+    let foreign = tab_as(&h, "focus-b", activate(&target, &owned)).await;
+    assert_eq!(foreign["status"], "refused", "{foreign}");
+    assert_eq!(h.extension.count_op("tab.activate"), 0);
+
+    let focused = tab_as(&h, "focus-a", activate(&target, &owned)).await;
+    assert_eq!(focused["activated"], true, "{focused}");
+    let tabs: Vec<_> = h
+        .extension
+        .frames()
+        .into_iter()
+        .filter(|frame| frame["op"] == "tab.activate")
+        .map(|frame| frame["tab"].as_u64().unwrap())
+        .collect();
+    assert_eq!(tabs, h.bridge_endpoint().owners().owned_by("focus-a"));
+    assert_eq!(tabs.len(), 1);
+    let closed = tab_as(
+        &h,
+        "focus-a",
+        json!({"action":"close", "target_id":target, "tab_id":owned}),
+    )
+    .await;
+    assert_eq!(closed["closed"], true);
+    let gone = tab_as(&h, "focus-a", activate(&target, &owned)).await;
+    assert_eq!(gone["refusal"]["code"], "browser_tab_not_found");
+    assert_eq!(h.extension.count_op("tab.activate"), 1);
+}
+
+#[tokio::test]
+async fn activate_reports_extension_failures_without_retrying() {
+    let (h, target, owned) = two_sessions("failure-a", "failure-b").await;
+    for (code, reason) in [
+        ("timeout", "tab_activate_timeout"),
+        ("detached", "tab_activate_failed"),
+        ("tab_gone", "tab_not_found"),
+    ] {
+        h.extension.tabs.lock().unwrap().activation_error = Some(code);
+        let result = tab_as(
+            &h,
+            "failure-a",
+            json!({"action": "activate", "target_id": target, "tab_id": owned}),
+        )
+        .await;
+        assert_eq!(result["refusal"]["detail"]["reason"], reason, "{result}");
+    }
+    assert_eq!(h.extension.count_op("tab.activate"), 3);
 }
 
 #[tokio::test]
